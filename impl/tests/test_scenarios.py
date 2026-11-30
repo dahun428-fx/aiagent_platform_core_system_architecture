@@ -156,6 +156,94 @@ class ScenarioTests(unittest.TestCase):
             with self.assertRaises(ref.Fault):
                 breaker.before_call()
 
+    # circuit: 시험 호출이 성공하면 완전히 닫힌다. 그 뒤로는 동시에 여러 호출을 받고, 실패 한 번으로는 다시 열리지 않는다.
+    def test_circuit_breaker_closes_after_successful_trial(self):
+        from unittest import mock
+        from gateway import model_route
+        breaker = model_route.CircuitBreaker()
+        with mock.patch.object(model_route, "BREAKER_COOLDOWN_S", 0.05):
+            for _ in range(3):
+                breaker.before_call()
+                breaker.after_call(ok=False)
+            breaker.opened_at -= 0.06  # 대기 시간이 지난 것으로 만든다(위 테스트와 같은 이유)
+            breaker.before_call()
+            breaker.after_call(ok=True)  # 시험 성공 → 닫힘
+            breaker.before_call()
+            breaker.before_call()  # 닫혔으므로 두 번째 호출도 바로 통과한다
+            breaker.after_call(ok=False)
+            breaker.before_call()  # 실패 한 번(문턱 3 미만)으로는 열리지 않는다
+
+    # 앱이 남은 시간을 길게 보내도 모델 경로는 자체 상한(5초)보다 오래 기다리지 않는다.
+    def test_model_route_caps_timeout_header(self):
+        from gateway import model_route
+        self.assertEqual(model_route.upstream_budget("300"), 0.3)
+        self.assertEqual(model_route.upstream_budget("60000"), model_route.UPSTREAM_TIMEOUT_S)
+
+    # upstream이 200을 줘도 model-result 계약에 안 맞으면(usage가 숫자 묶음이 아님) 모델 경로는 502로 끝낸다.
+    def test_model_route_rejects_invalid_upstream_result(self):
+        import threading
+        from common import JsonHandler, serve
+        from gateway import model_route
+        ref = load_ref()
+
+        # usage 모양이 틀린 200을 돌려주는 가짜 모델
+        class BadModel(JsonHandler):
+            def do_POST(self):
+                self.read_json()
+                self.send_json(200, {"content": "hi", "usage": "lots"})
+
+        server = serve(BadModel, 0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        route = model_route.ModelRoute(f"http://127.0.0.1:{server.server_address[1]}", "test-key")
+        with self.assertRaises(ref.Fault) as caught:
+            route.call_upstream([{"role": "user", "content": "hi"}], "self-hosted", run.new_traceparent(),
+                                model_route.time.monotonic() + 5)
+        self.assertEqual((caught.exception.status, caught.exception.code), (502, "UPSTREAM_ERROR"))
+
+    # 도구 경로가 409(같은 키 다른 인자)를 주면 Platform은 409 CONFLICT로, 202(처리 중)를 주면 503과 Retry-After 1로 전한다.
+    def test_platform_passes_tool_conflict_and_in_progress(self):
+        import threading
+        import platform_api
+        from common import JsonHandler, serve
+        ref = load_ref()
+        answers = [(409, {"code": "CONFLICT", "detail": "x"}), (202, None)]
+
+        # 미리 정해 둔 응답을 차례로 돌려주는 가짜 도구 경로
+        class Route(JsonHandler):
+            def do_POST(self):
+                self.read_json()
+                self.send_json(*answers.pop(0))
+
+        server = serve(Route, 0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(setattr, platform_api.current, "retry_after", None)
+        route = platform_api.HttpToolRoute(f"http://127.0.0.1:{server.server_address[1]}", "test-key")
+        request = {**ref.load("tool-invoke"), "traceparent": run.new_traceparent()}
+        for case, expected in (("tool 409", (409, "CONFLICT")), ("tool 202", (503, "UPSTREAM_UNAVAILABLE"))):
+            platform_api.current.retry_after = None
+            with self.subTest(case), self.assertRaises(ref.Fault) as caught:
+                route.invoke(request)
+            self.assertEqual((caught.exception.status, caught.exception.code), expected)
+        self.assertEqual(platform_api.current.retry_after, "1")
+
+    # 도구 서버에 연결조차 안 되면(요청이 나가지 않음) 도구 경로는 503으로 알리고 주소를 드러내지 않는다.
+    def test_tool_route_reports_unreachable_upstream_as_503(self):
+        import json
+        import uuid
+        from gateway import tool_route
+        ref = load_ref()
+        route = tool_route.ToolRoute("http://127.0.0.1:9", "test-key", self.stack.database_url)
+        body = {**ref.load("tool-invoke"), "traceparent": run.new_traceparent(),
+                "idempotencyKey": "unit-unreachable-" + uuid.uuid4().hex[:8]}
+        with self.assertRaises(ref.Fault) as caught:
+            route.invoke(body, None, None, sign("test-key", body))
+        self.assertEqual((caught.exception.status, caught.exception.code), (503, "UPSTREAM_UNAVAILABLE"))
+        self.assertNotIn("127.0.0.1", json.dumps(caught.exception.problem()))
+
 
 if __name__ == "__main__":
     unittest.main()
