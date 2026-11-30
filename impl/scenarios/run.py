@@ -18,7 +18,6 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from common import SIGNATURE_HEADER, call_json, load_ref, sign  # noqa: E402
-from gateway.tool_route import subject_digest  # noqa: E402
 from stack import Stack  # noqa: E402
 
 SCENARIOS = HERE / "scenarios.json"
@@ -46,11 +45,12 @@ def call_platform(stack, req, trace, _nonce=None):
 # Platform을 건너뛰고 모델 경로에 직접 model-request를 보낸다. 내부 구간에 끼어든 호출자를 흉내 낸다.
 # identity·policy는 예제 fixture에 시나리오의 값을 덮어써서 만든다.
 # sign: true면 스택의 키로 서명하고(기본), false면 서명을 빼며, afterSigning 의 값은 서명한 뒤에 본문에 덮어쓴다(변조).
+# bodyOverrides 의 값은 서명하기 전에 본문 최상위에 덮어쓴다(예: 헤더와 다른 traceparent).
 def call_model_route(stack, req, trace, _nonce=None):
     ref = load_ref()
     body = {"capability": "chat", "messages": [{"role": "user", "content": "hello"}],
             "identity": {**ref.load("identity"), **req.get("identity", {})},
-            "policy": {**ref.load("policy"), **req.get("policy", {})}, "traceparent": trace}
+            "policy": {**ref.load("policy"), **req.get("policy", {})}, "traceparent": trace, **req.get("bodyOverrides", {})}
     headers = {"Idempotency-Key": "scenario-" + uuid.uuid4().hex, "traceparent": trace, **req.get("headers", {})}
     if req.get("sign", True):
         headers[SIGNATURE_HEADER] = sign(stack.internal_key, body)
@@ -66,10 +66,14 @@ def call_model_route(stack, req, trace, _nonce=None):
 # grant: {"scopes": [...], "resources": [...]} 는 identity(위임 단계 포함)와 policy에 scope·자원을 더한다(쓰기 도구용).
 # worker: 보낼 도구 경로 프로세스(기본 tool-route, 두 번째 worker는 tool-route-2).
 # approval: 있으면 이 요청에 맞는 승인 기록을 만들어 도구 경로에 저장하고 approvalId를 붙인다. 안의 값은 승인에 덮어쓴다(예: 만료).
+#           subjectArguments가 있으면 그 인자로 승인 digest를 만든다(다른 인자에 대한 승인).
+# sign·bodyOverrides·headers 는 모델 경로와 같다. 헤더의 Idempotency-Key·traceparent는 덮어쓰기 전 값이다.
 def call_tool_route(stack, req, trace, nonce):
     ref = load_ref()
-    body = {**ref.load("tool-invoke"), "traceparent": trace, "idempotencyKey": req["idempotencyKey"] + "-" + nonce}
+    key = req["idempotencyKey"] + "-" + nonce
+    body = {**ref.load("tool-invoke"), "traceparent": trace, "idempotencyKey": key}
     body.update({k: req[k] for k in ("toolId", "version", "arguments") if k in req})
+    body.update(req.get("bodyOverrides", {}))
     grant = req.get("grant", {})
     identity, policy = body["identity"], body["policy"]
     identity["scopes"] = identity["scopes"] + grant.get("scopes", [])
@@ -78,13 +82,17 @@ def call_tool_route(stack, req, trace, nonce):
     policy["allowedScopes"] = policy["allowedScopes"] + grant.get("scopes", [])
     policy["allowedResources"] = policy["allowedResources"] + grant.get("resources", [])
     if "approval" in req:
+        # 승인 digest는 도구 경로 코드를 가져다 쓰지 않고 여기서 따로 계산한다. 같은 함수를 쓰면 그 함수가 틀려도 시나리오가 못 잡는다.
+        approval_args = req["approval"].get("subjectArguments", body["arguments"])
+        digest = ref.canonical_digest({"toolId": body["toolId"], "version": body["version"], "arguments": approval_args})
         approval = {**ref.load("approval"), "approvalId": "approval-" + nonce, "tenantId": identity["tenantId"],
-                    "invocationId": body["invocationId"], "subjectDigest": subject_digest(body),
-                    "policyVersion": policy["policyVersion"], **req["approval"]}
+                    "invocationId": body["invocationId"], "subjectDigest": digest, "policyVersion": policy["policyVersion"],
+                    **{k: v for k, v in req["approval"].items() if k != "subjectArguments"}}
         call_json("POST", stack.urls["tool-route"] + "/_approvals", approval)
         body["approvalId"] = approval["approvalId"]
-    headers = {"Idempotency-Key": body["idempotencyKey"], "traceparent": trace,
-               SIGNATURE_HEADER: sign(stack.internal_key, body)}
+    headers = {"Idempotency-Key": key, "traceparent": trace, **req.get("headers", {})}
+    if req.get("sign", True):
+        headers[SIGNATURE_HEADER] = sign(stack.internal_key, body)
     return call_json("POST", stack.urls[req.get("worker", "tool-route")] + "/v1/tool-invocations", body, headers)
 
 

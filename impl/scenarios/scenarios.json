@@ -141,6 +141,30 @@
       }
     },
     {
+      "id": "model-trace-mismatch",
+      "title": "헤더와 본문의 trace 다름",
+      "slice": "S1",
+      "request": {
+        "target": "model-route",
+        "bodyOverrides": {
+          "traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+        }
+      },
+      "expect": {
+        "status": 422,
+        "body": {
+          "code": "VALIDATION_ERROR",
+          "detail": "traceparent header and body differ"
+        },
+        "upstreamCalls": {
+          "fake-model": 0
+        },
+        "auditComponents": {
+          "model-route": []
+        }
+      }
+    },
+    {
       "id": "missing-scope",
       "title": "scope 없음",
       "slice": "S1",
@@ -510,6 +534,52 @@
       }
     },
     {
+      "id": "upstream-4xx",
+      "title": "모델 4xx는 재시도 안 함",
+      "slice": "S3",
+      "request": {
+        "agentId": "agent-demo",
+        "authorization": "Bearer mock-user",
+        "idempotencyKey": "scenario-upstream-4xx",
+        "body": {
+          "input": {
+            "type": "message",
+            "content": "hello"
+          },
+          "context": {
+            "tenantId": "tenant-demo",
+            "dataClassification": "internal"
+          },
+          "execution": {
+            "mode": "sync",
+            "timeoutMs": 5000
+          }
+        }
+      },
+      "fault": {
+        "fake-model": {
+          "status": 404
+        }
+      },
+      "expect": {
+        "status": 502,
+        "body": {
+          "code": "UPSTREAM_ERROR"
+        },
+        "noInternalAddress": true,
+        "upstreamCalls": {
+          "fake-model": 1
+        },
+        "auditComponents": {
+          "platform-api": [
+            "agent-gateway",
+            "runtime"
+          ],
+          "model-route": []
+        }
+      }
+    },
+    {
       "id": "circuit-breaker",
       "title": "circuit 열림과 회복",
       "slice": "S4",
@@ -630,6 +700,51 @@
                 "runtime"
               ],
               "model-route": []
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "rate-limit-ignores-denied",
+      "title": "거부된 호출은 한도를 쓰지 않음",
+      "slice": "S4",
+      "request": {
+        "target": "model-route"
+      },
+      "steps": [
+        {
+          "request": {
+            "identity": {
+              "scopes": [
+                "tools.read",
+                "agents.invoke"
+              ]
+            }
+          },
+          "repeat": 6,
+          "expect": {
+            "status": 403,
+            "body": {
+              "code": "FORBIDDEN",
+              "detail": "Policy denied"
+            },
+            "upstreamCalls": {
+              "fake-model": 0
+            }
+          }
+        },
+        {
+          "request": {
+            "identity": {}
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "content": "mock:hello"
+            },
+            "upstreamCalls": {
+              "fake-model": 1
             }
           }
         }
@@ -802,6 +917,179 @@
       }
     },
     {
+      "id": "tool-unsigned",
+      "title": "서명 없는 도구 호출",
+      "slice": "S5",
+      "request": {
+        "target": "tool-route",
+        "toolId": "tool-search",
+        "version": "0.1.0",
+        "arguments": {
+          "query": "hello"
+        },
+        "idempotencyKey": "scenario-tool-unsigned",
+        "sign": false
+      },
+      "expect": {
+        "status": 403,
+        "body": {
+          "code": "FORBIDDEN",
+          "detail": "Internal signature missing or invalid"
+        },
+        "upstreamCalls": {
+          "fake-tool": 0
+        },
+        "auditComponents": {
+          "tool-route": []
+        }
+      }
+    },
+    {
+      "id": "tool-key-mismatch",
+      "title": "헤더와 본문의 멱등성 키 다름",
+      "slice": "S5",
+      "request": {
+        "target": "tool-route",
+        "toolId": "tool-search",
+        "version": "0.1.0",
+        "arguments": {
+          "query": "hello"
+        },
+        "idempotencyKey": "scenario-tool-key-mismatch",
+        "bodyOverrides": {
+          "idempotencyKey": "other-key"
+        }
+      },
+      "expect": {
+        "status": 422,
+        "body": {
+          "code": "VALIDATION_ERROR",
+          "detail": "Idempotency-Key header and body differ"
+        },
+        "upstreamCalls": {
+          "fake-tool": 0
+        },
+        "auditComponents": {
+          "tool-route": []
+        }
+      }
+    },
+    {
+      "id": "tool-trace-mismatch",
+      "title": "도구 호출의 trace 다름",
+      "slice": "S5",
+      "request": {
+        "target": "tool-route",
+        "toolId": "tool-search",
+        "version": "0.1.0",
+        "arguments": {
+          "query": "hello"
+        },
+        "idempotencyKey": "scenario-tool-trace-mismatch",
+        "bodyOverrides": {
+          "traceparent": "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+        }
+      },
+      "expect": {
+        "status": 422,
+        "body": {
+          "code": "VALIDATION_ERROR",
+          "detail": "traceparent header and body differ"
+        },
+        "upstreamCalls": {
+          "fake-tool": 0
+        },
+        "auditComponents": {
+          "tool-route": []
+        }
+      }
+    },
+    {
+      "id": "tool-read-timeout",
+      "title": "도구 응답 지연",
+      "slice": "S5",
+      "request": {
+        "target": "tool-route",
+        "toolId": "tool-search",
+        "version": "0.1.0",
+        "arguments": {
+          "query": "hello"
+        },
+        "idempotencyKey": "scenario-tool-read-timeout",
+        "headers": {
+          "Request-Timeout-Ms": "300"
+        }
+      },
+      "fault": {
+        "fake-tool": {
+          "delayMs": 2000
+        }
+      },
+      "expect": {
+        "status": 504,
+        "elapsedMs": [
+          280,
+          700
+        ],
+        "body": {
+          "code": "UPSTREAM_TIMEOUT"
+        },
+        "noInternalAddress": true,
+        "upstreamCalls": {
+          "fake-tool": 1
+        },
+        "auditComponents": {
+          "tool-route": [
+            "credential-broker"
+          ]
+        }
+      }
+    },
+    {
+      "id": "tool-read-retry",
+      "title": "읽기 실패 뒤 같은 키로 다시",
+      "slice": "S5",
+      "request": {
+        "target": "tool-route",
+        "toolId": "tool-search",
+        "version": "0.1.0",
+        "arguments": {
+          "query": "hello"
+        },
+        "idempotencyKey": "scenario-tool-read-retry"
+      },
+      "steps": [
+        {
+          "fault": {
+            "fake-tool": {
+              "status": 500
+            }
+          },
+          "expect": {
+            "status": 502,
+            "body": {
+              "code": "UPSTREAM_ERROR"
+            },
+            "noInternalAddress": true
+          }
+        },
+        {
+          "expect": {
+            "status": 200,
+            "outputContent": "tool:hello",
+            "upstreamCalls": {
+              "fake-tool": 1
+            },
+            "auditFields": {
+              "tool-route": {
+                "outcome": "executed"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
       "id": "write-no-approval",
       "title": "승인 없는 쓰기",
       "slice": "S6a",
@@ -903,6 +1191,79 @@
         "body": {
           "code": "FORBIDDEN",
           "detail": "Approval is stale or not bound to this request"
+        },
+        "upstreamCalls": {
+          "fake-tool": 0
+        },
+        "auditComponents": {
+          "tool-route": []
+        }
+      }
+    },
+    {
+      "id": "write-approval-other-arguments",
+      "title": "다른 인자에 대한 승인",
+      "slice": "S6a",
+      "request": {
+        "target": "tool-route",
+        "toolId": "tool-ticket",
+        "version": "0.1.0",
+        "arguments": {
+          "query": "hello"
+        },
+        "grant": {
+          "scopes": [
+            "tools.write"
+          ],
+          "resources": [
+            "tool-ticket"
+          ]
+        },
+        "idempotencyKey": "scenario-write-approval-other-arguments",
+        "approval": {
+          "subjectArguments": {
+            "query": "something else"
+          }
+        }
+      },
+      "expect": {
+        "status": 403,
+        "body": {
+          "code": "FORBIDDEN",
+          "detail": "Approval is stale or not bound to this request"
+        },
+        "upstreamCalls": {
+          "fake-tool": 0
+        },
+        "auditComponents": {
+          "tool-route": []
+        }
+      }
+    },
+    {
+      "id": "write-resource-not-allowed",
+      "title": "정책이 허용하지 않은 쓰기 도구",
+      "slice": "S6a",
+      "request": {
+        "target": "tool-route",
+        "toolId": "tool-ticket",
+        "version": "0.1.0",
+        "arguments": {
+          "query": "hello"
+        },
+        "grant": {
+          "scopes": [
+            "tools.write"
+          ]
+        },
+        "idempotencyKey": "scenario-write-resource-not-allowed",
+        "approval": {}
+      },
+      "expect": {
+        "status": 403,
+        "body": {
+          "code": "FORBIDDEN",
+          "detail": "Tool not approved"
         },
         "upstreamCalls": {
           "fake-tool": 0
@@ -1018,6 +1379,46 @@
           }
         }
       ]
+    },
+    {
+      "id": "write-upstream-error",
+      "title": "쓰기 도구 오류 응답",
+      "slice": "S6a",
+      "request": {
+        "target": "tool-route",
+        "toolId": "tool-ticket",
+        "version": "0.1.0",
+        "arguments": {
+          "query": "hello"
+        },
+        "grant": {
+          "scopes": [
+            "tools.write"
+          ],
+          "resources": [
+            "tool-ticket"
+          ]
+        },
+        "idempotencyKey": "scenario-write-upstream-error",
+        "approval": {}
+      },
+      "fault": {
+        "fake-tool": {
+          "status": 500
+        }
+      },
+      "expect": {
+        "status": 200,
+        "body": {
+          "status": "unknown_outcome"
+        },
+        "noInternalAddress": true,
+        "auditFields": {
+          "tool-route": {
+            "outcome": "unknown_outcome"
+          }
+        }
+      }
     },
     {
       "id": "tool-concurrent-read",
