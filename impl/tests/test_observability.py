@@ -109,7 +109,8 @@ class TraceTreeTests(unittest.TestCase):
 
     # 호출 하나가 trace 하나: 정문 span의 부모는 앱이 보낸 span이고, 그 아래로 invoke_agent → (execute_tool → MCP tools/call, chat)이 이어진다.
     def test_one_invocation_is_one_trace_tree(self):
-        status, spans, trace = self.invoke(INVOICE, lambda s: find(s, "tools/call") and find(s, "chat") and find(s, "invoke_agent"))
+        status, spans, trace = self.invoke(INVOICE, lambda s: find(s, "tools/call") and find(s, "chat") and find(s, "invoke_agent")
+                                              and find(s, "POST"))  # 정문 span은 맨 마지막에 끝나 늦게 온다
         self.assertEqual(status, 200)
         by_id = {s["spanId"]: s for s in spans}
         front, agent = find(spans, "POST"), find(spans, "invoke_agent")
