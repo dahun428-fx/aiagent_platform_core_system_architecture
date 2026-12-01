@@ -10,7 +10,7 @@
 | RFC 9457 Problem Details | RFC | 모든 오류 본문(`application/problem+json`) | 적용됨 |
 | W3C Trace Context | Level 1 | `traceparent` 전파 | 적용됨 |
 | IETF Idempotency-Key 헤더 (httpapi 초안) | 초안 | Platform APIs·도구 경로의 `Idempotency-Key` | 적용됨 |
-| A2A 1.0 Agent Card | 1.0 | K1 Registry 항목 형식, K9 새 버전 등록 | K1에서 |
+| A2A 1.0 Agent Card | 1.0 | K1 Registry 항목 형식(공식 `a2a-sdk` 1.3.1의 `AgentCard` 타입으로 검사), 버전은 SemVer, K9 새 버전 등록 | 적용됨 (K1) |
 | A2A 1.0 Task | 1.0 | K4 실행 상태 이름(submitted, working, input-required, auth-required, completed, failed, canceled, rejected) | K4에서 |
 | OAuth 2.0 / OIDC, JWT (RFC 7519), RFC 9068 JWT access token | RFC | K3 사람·workload 토큰 | K3에서 |
 | RFC 8693 토큰 교환, RFC 8707 resource indicator | RFC | K3 Credential Broker: `act` 클레임으로 위임, `aud`는 도구 하나로 한정 | K3에서 |
@@ -33,4 +33,5 @@ Platform APIs(K2)와 Agent Tuning(K9)은 공통 표준이 없다. K2는 관리�
 |---|---|---|
 | ASI02 | Tool Misuse and Exploitation | 미승인 도구, 승인 없는·만료된·다른 요청의 승인, 같은 키 다른 인자 |
 | ASI03 | Identity and Privilege Abuse | 서명 없음·변조, scope 없음, tenant 불일치, 분류 낮춤, 기밀 데이터의 외부 모델 금지, 요청 무결성(헤더와 본문의 trace·멱등성 키 다름) |
+| ASI04 | Agentic Supply Chain Vulnerabilities | Registry: 같은 버전 덮어쓰기, 필수 필드 없는 카드, A2A에 없는 필드, SemVer 아닌 버전 |
 | ASI08 | Cascading Failures | 시간 초과, upstream 오류·끊김, circuit breaker, 호출 한도 |

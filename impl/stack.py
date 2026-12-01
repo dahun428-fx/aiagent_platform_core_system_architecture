@@ -1,8 +1,8 @@
-"""로컬 스택을 별도 프로세스로 띄운다: 가짜 모델·가짜 도구 → Agent Gateway 모델 경로·도구 경로 → Platform APIs.
+"""로컬 스택을 별도 프로세스로 띄운다: Agent Factory Registry, 가짜 모델·가짜 도구 → Agent Gateway 모델 경로·도구 경로 → Platform APIs.
 
 각 서비스는 127.0.0.1의 빈 포트에 바인딩하고, 표준 출력 첫 줄에 그 포트를 출력한다.
 내부 구간 서명 키는 실행마다 새로 만들어 환경 변수로 넘긴다. 파일이나 저장소에는 남지 않는다.
-도구 경로의 effect ledger는 PostgreSQL을 쓴다. 환경 변수 IMPL_DATABASE_URL이 있으면 그 DB를 쓰고(예: compose로 띄운 DB),
+Registry의 Agent Card와 도구 경로의 effect ledger는 PostgreSQL을 쓴다. 환경 변수 IMPL_DATABASE_URL이 있으면 그 DB를 쓰고(예: compose로 띄운 DB),
 없으면 설치된 PostgreSQL(initdb·pg_ctl)로 임시 DB를 만들어 띄우고 끝나면 지운다.
 직접 실행하면 스택을 띄운 채로 둔다: python impl/stack.py
 """
@@ -133,6 +133,7 @@ class Stack:
             if not self.database_url:
                 self.database = TempPostgres()
                 self.database_url = self.database.url
+            self._start("agent-registry", "factory/registry.py")
             model = self._start("fake-model", "fakes/fake_model.py")
             tool = self._start("fake-tool", "fakes/fake_tool.py")
             model_route = self._start("model-route", "gateway/model_route.py", "--upstream", model)

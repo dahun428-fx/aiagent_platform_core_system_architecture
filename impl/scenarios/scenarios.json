@@ -2,6 +2,226 @@
   "version": 1,
   "scenarios": [
     {
+      "id": "registry-register",
+      "title": "Agent 등록과 조회",
+      "slice": "K1",
+      "request": {
+        "target": "registry"
+      },
+      "steps": [
+        {
+          "request": {
+            "action": "register"
+          },
+          "expect": {
+            "status": 201,
+            "body": {
+              "version": "1.0.0"
+            }
+          }
+        },
+        {
+          "request": {
+            "action": "get"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "version": "1.0.0",
+              "description": "청구서 문서를 읽어 거래처, 금액, 지급 기한을 요약한다."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "registry-new-version",
+      "title": "새 버전은 새 행",
+      "slice": "K1",
+      "request": {
+        "target": "registry"
+      },
+      "steps": [
+        {
+          "request": {
+            "action": "register",
+            "card": {
+              "version": "1.9.0"
+            }
+          },
+          "expect": {
+            "status": 201
+          }
+        },
+        {
+          "request": {
+            "action": "register",
+            "card": {
+              "version": "1.10.0",
+              "description": "v2 후보"
+            }
+          },
+          "expect": {
+            "status": 201
+          }
+        },
+        {
+          "request": {
+            "action": "get"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "version": "1.10.0",
+              "description": "v2 후보"
+            }
+          }
+        },
+        {
+          "request": {
+            "action": "get",
+            "version": "1.9.0"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "version": "1.9.0",
+              "description": "청구서 문서를 읽어 거래처, 금액, 지급 기한을 요약한다."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "registry-no-overwrite",
+      "title": "같은 버전 덮어쓰기 거부",
+      "slice": "K1",
+      "owasp": [
+        "ASI04"
+      ],
+      "request": {
+        "target": "registry"
+      },
+      "steps": [
+        {
+          "request": {
+            "action": "register"
+          },
+          "expect": {
+            "status": 201
+          }
+        },
+        {
+          "request": {
+            "action": "register",
+            "card": {
+              "description": "몰래 바꾼 설명"
+            }
+          },
+          "expect": {
+            "status": 409,
+            "body": {
+              "code": "CONFLICT"
+            }
+          }
+        },
+        {
+          "request": {
+            "action": "get"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "description": "청구서 문서를 읽어 거래처, 금액, 지급 기한을 요약한다."
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "registry-missing-field",
+      "title": "필수 필드 없는 카드",
+      "slice": "K1",
+      "owasp": [
+        "ASI04"
+      ],
+      "request": {
+        "target": "registry"
+      },
+      "steps": [
+        {
+          "request": {
+            "action": "register",
+            "card": {
+              "skills": null
+            }
+          },
+          "expect": {
+            "status": 422,
+            "body": {
+              "code": "VALIDATION_ERROR",
+              "detail": "Agent Card is missing required field: skills"
+            }
+          }
+        },
+        {
+          "request": {
+            "action": "get"
+          },
+          "expect": {
+            "status": 404,
+            "body": {
+              "code": "NOT_FOUND"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "registry-unknown-field",
+      "title": "A2A에 없는 필드",
+      "slice": "K1",
+      "owasp": [
+        "ASI04"
+      ],
+      "request": {
+        "target": "registry",
+        "action": "register",
+        "card": {
+          "owner": "team-a"
+        }
+      },
+      "expect": {
+        "status": 422,
+        "body": {
+          "code": "VALIDATION_ERROR",
+          "detail": "Agent Card does not match A2A 1.0"
+        }
+      }
+    },
+    {
+      "id": "registry-bad-version",
+      "title": "SemVer가 아닌 버전",
+      "slice": "K1",
+      "owasp": [
+        "ASI04"
+      ],
+      "request": {
+        "target": "registry",
+        "action": "register",
+        "card": {
+          "version": "1.0"
+        }
+      },
+      "expect": {
+        "status": 422,
+        "body": {
+          "code": "VALIDATION_ERROR",
+          "detail": "Agent Card version must be SemVer MAJOR.MINOR.PATCH"
+        }
+      }
+    },
+    {
       "id": "normal-call",
       "title": "정상 호출",
       "slice": "S0",
