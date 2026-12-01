@@ -12,6 +12,51 @@ import run  # noqa: E402
 from stack import Stack  # noqa: E402
 
 
+class RunnerTimingTests(unittest.TestCase):
+    """느린 러너(Windows CI)에서도 시간 창에 기대는 시나리오가 흔들리지 않게 하는 실행 방식."""
+
+    # burst: 마지막 요청 앞의 repeat-1개를 한꺼번에 보내고, 마지막 하나는 그 뒤에 보내 그 응답으로 판정한다.
+    # 요청 하나가 0.2초 걸려도 6번이 1초 창 안에 닿는다(차례로 보내면 1.2초).
+    def test_burst_sends_all_but_last_together(self):
+        import threading
+        import time
+        starts, lock = [], threading.Lock()
+
+        def slow_send(stack, req, trace, nonce):
+            with lock:
+                starts.append(time.monotonic())
+                number = len(starts)
+            time.sleep(0.2)
+            return 200, {}, {"n": number}
+
+        began = time.monotonic()
+        _, (status, _, body), _ = run.send_repeated(slow_send, None, {}, "x", repeat=6, burst=True)
+        self.assertEqual((status, body), (200, {"n": 6}))
+        self.assertLess(starts[-1] - began, 0.6)
+        self.assertGreaterEqual(starts[-1] - max(starts[:-1]), 0.15)  # 마지막은 앞의 응답을 받은 뒤에 보낸다
+
+    # burst가 없으면 지금처럼 차례로 보낸다.
+    def test_repeat_without_burst_is_sequential(self):
+        calls = []
+        result = run.send_repeated(lambda *a: calls.append(1) or (200, {}, {"n": len(calls)}), None, {}, "x", repeat=3)
+        self.assertEqual(result[1][2], {"n": 3})
+
+    # 짧은 시간 창(rate limit 1초)에 기대는 시나리오는 burst로 보낸다. 백그라운드 호출 뒤 기다림은 느린 러너에서도
+    # 요청이 도구에 닿을 만큼(1초) 길다.
+    def test_window_sensitive_scenarios_are_runner_safe(self):
+        scenarios = {s["id"]: s for s in run.load_scenarios()}
+        self.assertTrue(scenarios["rate-limit"]["steps"][0].get("burst"))
+        # circuit이 열리면 upstream을 기다리지 않고 곧바로 답한다: 상한은 느린 러너를 견디되 timeout보다 훨씬 짧다.
+        circuit = scenarios["circuit-breaker"]
+        high = circuit["steps"][1]["expect"]["elapsedMs"][1]
+        self.assertTrue(500 <= high <= circuit["request"]["body"]["execution"]["timeoutMs"] / 5, high)
+        for scenario in scenarios.values():
+            for step in scenario.get("steps", []):
+                if step.get("background"):
+                    with self.subTest(scenario["id"]):
+                        self.assertGreaterEqual(step.get("settleMs", 0), 1000)
+
+
 class ScenarioTests(unittest.TestCase):
     # 테스트 클래스 전체에서 스택을 한 번만 띄우고 끝나면 끈다.
     @classmethod
