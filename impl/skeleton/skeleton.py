@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parent / "scenarios"))
 import run  # noqa: E402
+from common import call_json  # noqa: E402
 from stack import Stack  # noqa: E402
 
 JOURNEY = HERE / "journey.json"
@@ -29,6 +30,23 @@ LABELS = {"green": "초록", "red": "빨강", "missing": "아직 없음"}
 # 관통 시나리오의 단계 목록을 읽는다.
 def load_journey(path=JOURNEY):
     return json.loads(Path(path).read_text(encoding="utf-8"))["steps"]
+
+
+# register 단계: invoice-summary의 Agent Card(A2A 1.0)를 Registry에 등록하고, 최신 버전으로 조회한 카드가 등록한 카드와
+# 같은지, 같은 버전을 다시 등록하면 409로 거부되는지(덮어쓰지 않는지) 본다.
+def check_register(stack, step):
+    card = json.loads(run.CARD.read_text(encoding="utf-8"))
+    agents = stack.urls["agent-registry"] + "/v1/agents"
+    created = call_json("POST", agents, card)[0]
+    fetched_status, _, fetched = call_json("GET", agents + "/" + card["name"])
+    again = call_json("POST", agents, card)[0]
+    if created != 201:
+        return False, f"등록 실패: {created}"
+    if (fetched_status, fetched) != (200, card):
+        return False, "조회한 Agent Card가 등록한 카드와 다르다"
+    if again != 409:
+        return False, f"같은 버전을 다시 등록했는데 거부하지 않았다: {again}"
+    return True, f"{card['name']} {card['version']} 등록, 조회한 Agent Card 일치, 같은 버전 다시 등록은 409"
 
 
 # gateway 단계: 이 단계에 적힌 기존 시나리오(정상 호출, 도구 쓰는 Agent, 승인된 쓰기)가 모두 통과해야 한다.
@@ -44,7 +62,7 @@ def check_gateway(stack, step):
 
 
 # 단계 id → 확인 함수. 여기에 없는 단계는 아직 만들지 않은 것이다.
-CHECKS = {"gateway": check_gateway}
+CHECKS = {"register": check_register, "gateway": check_gateway}
 
 
 # 스택을 새로 띄워 단계마다 확인하고, 끝나면 스택을 끈다. 단계마다 {id, title, layer, section, standard, state, detail}.

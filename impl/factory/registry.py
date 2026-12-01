@@ -1,0 +1,175 @@
+"""Agent Factory Registry: Agent를 A2A 1.0 Agent Card로 등록하고 조회한다.
+
+등록 레코드는 A2A 1.0 Agent Card 그대로다. 카드 검사는 공식 A2A Python SDK(a2a-sdk)의 AgentCard 타입으로 한다:
+사양에 없는 필드는 받지 않고, 사양이 필수(REQUIRED)로 표시한 필드가 비면 거부한다.
+버전은 SemVer(MAJOR.MINOR.PATCH)이고, (이름, 버전) 한 쌍이 PostgreSQL 표 agent_cards의 한 줄이다.
+새 버전은 새 줄로 쌓이고 이미 있는 버전은 덮어쓰지 않는다(409). 조회는 최신 버전(SemVer 순서) 또는 특정 버전이다.
+
+POST /v1/agents                              Agent Card 등록 → 201, 같은 이름·버전이 있으면 409
+GET  /v1/agents/<name>                       최신 버전의 Agent Card
+GET  /v1/agents/<name>/versions/<version>    그 버전의 Agent Card
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sys
+from pathlib import Path
+
+import psycopg
+from a2a.types import AgentCard
+from google.api import field_behavior_pb2
+from google.protobuf.json_format import MessageToDict, ParseDict, ParseError
+from psycopg.types.json import Jsonb
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from common import DATABASE_ENV, JsonHandler, load_ref, serve  # noqa: E402
+
+ref = load_ref()
+NAME = re.compile(r"[a-z][a-z0-9.-]{1,63}")  # 조회 주소에 그대로 들어가므로 소문자·숫자·점·하이픈만
+SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")  # SemVer 2.0의 MAJOR.MINOR.PATCH(앞자리 0 금지)
+PATH = re.compile(r"/v1/agents/([^/]+)(?:/versions/([^/]+))?")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS agent_cards (
+    name       text NOT NULL,
+    version    text NOT NULL,
+    card       jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (name, version)
+);
+"""
+
+
+# 메시지에서 비어 있는 필수 필드의 경로(예: skills[0].tags)를 찾는다. 없으면 None.
+# 필수 여부는 A2A 사양의 proto 정의에 붙은 google.api.field_behavior = REQUIRED 표시를 그대로 읽는다.
+def missing_required(message, prefix=""):
+    for field in message.DESCRIPTOR.fields:
+        path = prefix + field.json_name
+        value = getattr(message, field.name)
+        if field_behavior_pb2.REQUIRED in field.GetOptions().Extensions[field_behavior_pb2.field_behavior]:
+            present = len(value) > 0 if field.is_repeated else (
+                message.HasField(field.name) if field.has_presence else value != field.default_value)
+            if not present:
+                return path
+        # 안쪽 메시지의 필수 필드도 본다: 목록이면 항목마다, map이면 값마다, 하나짜리면 채워져 있을 때만.
+        if field.message_type is None:
+            continue
+        if field.message_type.GetOptions().map_entry:
+            if field.message_type.fields_by_name["value"].message_type is None:  # 값이 문자열 같은 단순 값인 map
+                continue
+            children = [(f"{path}.{k}", v) for k, v in value.items()]
+        elif field.is_repeated:
+            children = [(f"{path}[{i}]", item) for i, item in enumerate(value)]
+        else:
+            children = [(path, value)] if message.HasField(field.name) else []
+        for child_path, child in children:
+            found = missing_required(child, child_path + ".")
+            if found:
+                return found
+    return None
+
+
+# Agent Card 하나를 검사하고, A2A 1.0의 JSON 표기(camelCase, 기본값 생략)로 맞춘 카드를 돌려준다.
+# 맞지 않으면 422 VALIDATION_ERROR이고 detail에 이유를 적는다.
+def validate_card(card):
+    try:
+        message = ParseDict(card, AgentCard())
+    except ParseError:
+        raise ref.Fault(422, "VALIDATION_ERROR", "Agent Card does not match A2A 1.0") from None
+    missing = missing_required(message)
+    if missing:
+        raise ref.Fault(422, "VALIDATION_ERROR", "Agent Card is missing required field: " + missing)
+    if not SEMVER.fullmatch(message.version):
+        raise ref.Fault(422, "VALIDATION_ERROR", "Agent Card version must be SemVer MAJOR.MINOR.PATCH")
+    if not NAME.fullmatch(message.name):
+        raise ref.Fault(422, "VALIDATION_ERROR", "Agent name must match ^" + NAME.pattern + "$")
+    return MessageToDict(message)
+
+
+# 버전 목록 중 최신(SemVer 순서). 문자열 순서로 고르면 1.9.0이 1.10.0보다 뒤가 된다.
+def latest(versions):
+    return max(versions, key=lambda v: tuple(int(part) for part in v.split(".")))
+
+
+class Registry:
+    """agent_cards 표 하나에 (이름, 버전)마다 카드 한 줄. 줄은 쌓이기만 하고 바뀌지 않는다."""
+
+    def __init__(self, url):
+        self.url = url
+        with self.connect() as conn:
+            conn.execute(SCHEMA)
+
+    # 호출마다 새 연결을 연다(autocommit). shortcut: 연결 풀이 없다. effect ledger와 같다.
+    def connect(self):
+        return psycopg.connect(self.url, autocommit=True, connect_timeout=5)
+
+    # 검사를 통과한 카드를 새 줄로 넣는다. 같은 이름·버전이 이미 있으면 넣지 않고 False.
+    # ON CONFLICT DO NOTHING 한 문장이라 동시에 같은 버전을 등록해도 하나만 들어간다.
+    def register(self, card):
+        with self.connect() as conn:
+            return conn.execute("INSERT INTO agent_cards (name, version, card) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                                (card["name"], card["version"], Jsonb(card))).rowcount == 1
+
+    # 카드 하나를 읽는다. version이 없으면 최신 버전. 없으면 None.
+    def get(self, name, version=None):
+        with self.connect() as conn:
+            rows = dict(conn.execute("SELECT version, card FROM agent_cards WHERE name = %s", (name,)).fetchall())
+        if not rows:
+            return None
+        return rows.get(version or latest(rows))
+
+
+# HTTP 서버를 만든다. port 0이면 OS가 빈 포트를 골라 준다.
+def make_server(database_url, port=0):
+    registry = Registry(database_url)
+
+    class Handler(JsonHandler):
+        # 받은 traceparent를 성공 응답 헤더에 돌려주고, 오류면 Problem Details(RFC 9457)에 trace id를 담는다.
+        def reply(self, status, card):
+            trace = self.headers.get("traceparent")
+            self.send_json(status, card, headers={"traceparent": trace} if trace else None)
+
+        def fail(self, exc):
+            self.send_json(exc.status, exc.problem(self.headers.get("traceparent")), "application/problem+json")
+
+        # GET: 기동 확인, 최신 버전 조회, 특정 버전 조회.
+        def do_GET(self):
+            if self.path == "/health/ready":
+                self.send_json(200, {"status": "ok"})
+                return
+            match = PATH.fullmatch(self.path)
+            card = registry.get(*match.groups()) if match else None
+            if card is None:
+                self.fail(ref.Fault(404, "NOT_FOUND", "Agent not found"))
+            else:
+                self.reply(200, card)
+
+        # POST /v1/agents: 카드를 검사하고 새 줄로 등록한다.
+        def do_POST(self):
+            try:
+                if self.path != "/v1/agents":
+                    raise ref.Fault(404, "NOT_FOUND", "Unknown path")
+                card = validate_card(self.read_json())
+                if not registry.register(card):
+                    raise ref.Fault(409, "CONFLICT", "Agent version already registered")
+                self.reply(201, card)
+            except ref.Fault as exc:
+                self.fail(exc)
+            except (ValueError, TypeError):
+                self.fail(ref.Fault(400, "VALIDATION_ERROR", "Malformed request"))
+
+    return serve(Handler, port)
+
+
+# 단독 실행: 첫 줄에 포트 번호를 출력한다. stack.py가 이 줄을 읽어 주소를 안다.
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=0)
+    args = parser.parse_args()
+    if not os.environ.get(DATABASE_ENV):
+        sys.exit(f"{DATABASE_ENV} is required")
+    server = make_server(os.environ[DATABASE_ENV], args.port)
+    print(server.server_address[1], flush=True)
+    server.serve_forever()

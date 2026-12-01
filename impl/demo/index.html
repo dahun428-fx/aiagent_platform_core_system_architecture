@@ -164,6 +164,13 @@ function requestSummary(s) {
       " · 인자 ", el("code", {}, JSON.stringify(r.arguments)), " · 멱등성 키 ", el("code", {}, r.idempotencyKey + "-<실행마다 새 값>"),
       ...extra, tail);
   }
+  // Registry 직접 호출: 예제 Agent Card(invoice-summary)에 바꾼 값, 단계마다 등록·조회는 단계 표에 나온다
+  if (r.target === "registry") {
+    return el("div", { class: "meta" }, "요청 ", el("code", {}, "POST /v1/agents"), " · ", el("code", {}, "GET /v1/agents/<name>"),
+      " (Agent Factory Registry) · 카드 ", el("code", {}, "invoice-summary.card.json"),
+      " · 이름 ", el("code", {}, "invoice-summary-<실행마다 새 값>"),
+      ...(r.card ? [" · 바꾼 값 ", el("code", {}, JSON.stringify(r.card))] : []), tail);
+  }
   const b = r.body || {};
   return el("div", { class: "meta" },
     "요청 ", el("code", {}, `POST /v1/agents/${r.agentId}/invocations`),

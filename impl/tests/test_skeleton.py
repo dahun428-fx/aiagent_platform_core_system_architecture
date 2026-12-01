@@ -65,31 +65,39 @@ class SkeletonRunTests(unittest.TestCase):
         self.assertEqual(states, {step: ("green" if step in BUILT else "missing") for step in STEPS})
         self.assertEqual(skeleton.exit_code(results), 0)
 
-    # register 단계는 무엇이든 받아 주는 Registry를 통과시키지 않는다: 같은 버전을 다시 등록하면 거부해야 하고,
-    # 조회한 카드가 등록한 카드와 같아야 한다. 가짜 Registry를 띄워 확인 함수만 본다.
-    def test_register_check_fails_on_registry_that_accepts_everything(self):
+    # register 단계는 고장 난 Registry를 통과시키지 않는다. 고장 하나씩만 심은 가짜 Registry를 띄워 확인 함수만 본다:
+    # 등록에 201이 아닌 답, 조회한 카드가 등록한 카드와 다름, 같은 버전을 다시 등록해도 받아 줌(덮어쓰기).
+    def test_register_check_catches_each_broken_registry(self):
         import threading
         from common import JsonHandler, serve
         import skeleton
+        broken = {"created 200": {"create": 200}, "wrong card": {"card": {"name": "invoice-summary"}},
+                  "overwrite": {"repeat": 201}}
+        for label, fault in broken.items():
+            stored = []
 
-        class AcceptAll(JsonHandler):
-            # 등록은 언제나 201, 조회는 언제나 빈 카드
-            def do_POST(self):
-                self.read_json()
-                self.send_json(201, {})
+            class FakeRegistry(JsonHandler):
+                # 처음 등록은 저장하고 fault["create"](기본 201), 같은 카드를 다시 등록하면 fault["repeat"](기본 409)
+                def do_POST(self):
+                    card = self.read_json()
+                    status = fault.get("repeat", 409) if stored else fault.get("create", 201)
+                    stored.append(card)
+                    self.send_json(status, card)
 
-            def do_GET(self):
-                self.send_json(200, {"name": "invoice-summary"})
+                # 저장한 카드를 돌려준다. fault["card"]가 있으면 그것을 돌려준다
+                def do_GET(self):
+                    self.send_json(200, fault.get("card", stored[0]))
 
-        server = serve(AcceptAll, 0)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            stack = type("FakeStack", (), {"urls": {"agent-registry": f"http://127.0.0.1:{server.server_address[1]}"}})
-            passed, _ = skeleton.check_register(stack, {"id": "register"})
-        finally:
-            server.shutdown()
-            server.server_close()
-        self.assertFalse(passed)
+            server = serve(FakeRegistry, 0)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                stack = type("FakeStack", (), {"urls": {"agent-registry": f"http://127.0.0.1:{server.server_address[1]}"}})
+                passed, _ = skeleton.check_register(stack, {"id": "register"})
+            finally:
+                server.shutdown()
+                server.server_close()
+            with self.subTest(label):
+                self.assertFalse(passed)
 
     # 확인 함수가 실패를 돌려준 단계는 빨강이다(스택은 띄우지 않고 가짜로 바꿔 빠르게 본다).
     def test_failing_check_turns_red(self):
@@ -97,7 +105,8 @@ class SkeletonRunTests(unittest.TestCase):
         from unittest import mock
         import skeleton
         with mock.patch.object(skeleton, "Stack", contextlib.nullcontext), \
-                mock.patch.dict(skeleton.CHECKS, {"gateway": lambda stack, step: (False, "고장")}):
+                mock.patch.dict(skeleton.CHECKS, {"register": lambda stack, step: (True, "정상"),
+                                                  "gateway": lambda stack, step: (False, "고장")}):
             results = skeleton.run_journey()
         gateway = next(r for r in results if r["id"] == "gateway")
         self.assertEqual((gateway["state"], gateway["detail"]), ("red", "고장"))

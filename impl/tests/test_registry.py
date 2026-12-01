@@ -34,6 +34,12 @@ class CardValidationTests(unittest.TestCase):
         from factory import registry
         self.assertEqual(registry.validate_card(copy.deepcopy(CARD)), CARD)
 
+    # 저장하는 카드는 A2A 1.0의 JSON 표기다. proto 필드 이름(snake_case)으로 보내도 camelCase로 맞춰 저장한다.
+    def test_card_is_stored_in_a2a_json_form(self):
+        from factory import registry
+        card = {("default_input_modes" if k == "defaultInputModes" else k): v for k, v in CARD.items()}
+        self.assertEqual(registry.validate_card(card), CARD)
+
     # 필수 필드가 하나라도 없으면 거부하고, 어느 필드인지 알려 준다.
     def test_each_required_field_is_enforced(self):
         for field in REQUIRED:

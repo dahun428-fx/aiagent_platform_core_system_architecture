@@ -37,13 +37,27 @@ upstream 실패는 시간 초과 504, 연결 실패 503 `UPSTREAM_UNAVAILABLE`, 
 
 ## 스켈레톤 지도 (K0)
 
-[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent Gateway 단계(S0~S6b)만 초록이고, 나머지 9단계는 섹션 K1~K9에서 하나씩 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
+[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent 등록(K1)과 Agent Gateway(S0~S6b) 단계가 초록이고, 나머지 8단계는 섹션 K2~K9에서 하나씩 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
 
 서비스끼리 주고받는 형식은 표준을 따른다. 따르는 표준과 버전은 [STANDARDS.md](STANDARDS.md)에 고정한다. 거부·장애 시나리오에는 막는 위험의 OWASP Agentic Top 10 번호(`owasp`)를 붙이고, `make scenarios` 표와 `make demo` 화면에 함께 보인다.
 
+## Agent Factory Registry (K1)
+
+관통 시나리오의 첫 단계다. Agent는 [A2A 1.0](https://a2a-protocol.org/) Agent Card 그대로 등록된다(`impl/factory/registry.py`, 예제 카드 `impl/factory/invoice-summary.card.json`).
+
+```
+POST /v1/agents                              Agent Card 등록 → 201, 같은 이름·버전이 있으면 409 CONFLICT
+GET  /v1/agents/<name>                       최신 버전(SemVer 순서)의 Agent Card
+GET  /v1/agents/<name>/versions/<version>    그 버전의 Agent Card
+```
+
+카드 검사는 공식 A2A Python SDK(`a2a-sdk`)의 `AgentCard` 타입으로 한다. A2A에 없는 필드는 422 `Agent Card does not match A2A 1.0`, 사양이 필수로 표시한 필드(`name`, `description`, `supportedInterfaces`, `version`, `capabilities`, `defaultInputModes`, `defaultOutputModes`, `skills`, 그리고 스킬의 `tags`처럼 안쪽 필수 필드)가 비면 422와 함께 어느 필드인지(`skills[0].tags`) 알려 준다. 버전은 SemVer `MAJOR.MINOR.PATCH`만 받고, Agent 이름은 조회 주소에 들어가므로 소문자·숫자·점·하이픈만 받는다.
+
+PostgreSQL 표 `agent_cards`에 (이름, 버전)마다 한 줄이다. 새 버전은 새 줄로 쌓이고, 이미 있는 버전을 다른 내용으로 다시 등록하면 409로 거부한다(덮어쓰기 금지). K9 Agent Tuning이 v2 후보를 이 표에 새 줄로 올린다.
+
 ## PostgreSQL
 
-도구 경로에는 PostgreSQL이 필요하다. 둘 중 하나를 고른다.
+Registry와 도구 경로에는 PostgreSQL이 필요하다. 둘 중 하나를 고른다.
 
 - 설치된 PostgreSQL(`initdb`·`pg_ctl`이 PATH, `PGBIN`, 또는 흔한 설치 위치에 있음): 아무것도 하지 않아도 된다. `stack.py`가 실행마다 임시 DB를 만들고 끝나면 지운다. root로는 `initdb`가 돌지 않는다.
 - Docker: `make db`로 띄우고 `IMPL_DATABASE_URL=postgresql://impl:impl@127.0.0.1:55432/impl make demo`처럼 주소를 함께 준다. 이미 있는 다른 PostgreSQL도 같은 환경 변수로 쓸 수 있다.
