@@ -222,6 +222,43 @@
       }
     },
     {
+      "id": "platform-unregistered-agent",
+      "title": "등록되지 않은 Agent 호출",
+      "slice": "K2",
+      "owasp": [
+        "ASI10"
+      ],
+      "request": {
+        "agentId": "my-message-agent",
+        "authorization": "Bearer mock-user",
+        "idempotencyKey": "scenario-unregistered",
+        "body": {
+          "input": {
+            "type": "message",
+            "content": "hello"
+          },
+          "context": {
+            "tenantId": "tenant-demo",
+            "dataClassification": "internal"
+          },
+          "execution": {
+            "mode": "sync",
+            "timeoutMs": 5000
+          }
+        }
+      },
+      "expect": {
+        "status": 404,
+        "body": {
+          "code": "NOT_FOUND",
+          "detail": "Agent is not registered"
+        },
+        "upstreamCalls": {
+          "fake-model": 0
+        }
+      }
+    },
+    {
       "id": "normal-call",
       "title": "정상 호출",
       "slice": "S0",
