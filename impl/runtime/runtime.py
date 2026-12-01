@@ -19,6 +19,7 @@ import hmac
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -113,29 +114,41 @@ class HttpToolRoute:
 
 
 # Task 저장소: PostgreSQL 표 tasks에 Task 하나당 한 줄(A2A 1.0 Task JSON). 상태가 바뀔 때마다 같은 줄을 덮어쓴다.
+# 실행 하나에 쓰기가 세 번(SUBMITTED, WORKING, 끝) 있어서, 쓸 때마다 연결을 새로 열면 연결이 느린 환경(Windows)에서
+# 호출 하나가 수백 ms 늘어난다. 그래서 연결 하나를 열어 두고 잠금으로 나눠 쓴다. 끊겼으면 한 번 다시 연결한다.
+# shortcut: 연결 풀 대신 연결 하나다. 동시 실행이 많아지면 풀(psycopg_pool)로 바꾼다.
 class TaskStore:
     def __init__(self, url):
         self.url = url
-        with self.connect() as conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS tasks (task_id text PRIMARY KEY, agent_id text NOT NULL,"
-                         " task jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())")
+        self.conn = None
+        self.lock = threading.Lock()
+        self.run("CREATE TABLE IF NOT EXISTS tasks (task_id text PRIMARY KEY, agent_id text NOT NULL,"
+                 " task jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())")
 
-    # 호출마다 새 연결을 연다(autocommit). shortcut: 연결 풀이 없다. Registry, 호출 결과 저장소와 같다.
-    def connect(self):
-        return psycopg.connect(self.url, autocommit=True, connect_timeout=5)
+    # SQL 하나를 열어 둔 연결로 실행하고 첫 줄을 돌려준다(없으면 None). 연결이 끊겨 있으면 다시 열어 한 번 더 해 본다.
+    def run(self, sql, params=()):
+        with self.lock:
+            for attempt in (1, 2):
+                try:
+                    if self.conn is None or self.conn.closed:
+                        self.conn = psycopg.connect(self.url, autocommit=True, connect_timeout=5)
+                    cursor = self.conn.execute(sql, params)
+                    return cursor.fetchone() if cursor.description else None
+                except psycopg.OperationalError:
+                    self.conn = None
+                    if attempt == 2:
+                        raise
 
     # Task를 저장한다. 저장하기 전에 공식 A2A SDK의 Task 타입으로 사양에 맞는지 확인한다(안 맞으면 ParseError).
     def save(self, task):
         ParseDict(task, Task())
-        with self.connect() as conn:
-            conn.execute("INSERT INTO tasks (task_id, agent_id, task) VALUES (%s, %s, %s) ON CONFLICT (task_id)"
-                         " DO UPDATE SET task = EXCLUDED.task, updated_at = now()",
-                         (task["id"], task["metadata"]["agentId"], Jsonb(task)))
+        self.run("INSERT INTO tasks (task_id, agent_id, task) VALUES (%s, %s, %s) ON CONFLICT (task_id)"
+                 " DO UPDATE SET task = EXCLUDED.task, updated_at = now()",
+                 (task["id"], task["metadata"]["agentId"], Jsonb(task)))
 
     # Task 하나. 없으면 None.
     def get(self, task_id):
-        with self.connect() as conn:
-            row = conn.execute("SELECT task FROM tasks WHERE task_id = %s", (task_id,)).fetchone()
+        row = self.run("SELECT task FROM tasks WHERE task_id = %s", (task_id,))
         return row[0] if row else None
 
 
