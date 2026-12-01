@@ -91,12 +91,16 @@ class InvoiceMcpServerTests(unittest.TestCase):
         self.assertIn("/.well-known/oauth-protected-resource", headers["www-authenticate"])
 
     # 이 서버를 대상으로 하지 않은 토큰은 받지 않는다: 정문 API용 사용자 토큰(token passthrough), 다른 도구용 위임 토큰,
-    # 대신 일하는 Agent(act)가 없는 토큰.
+    # 대신 일하는 Agent(act)가 없는 토큰, 같은 키로 서명했어도 access token(typ at+jwt)이 아닌 JWT(예: ID 토큰).
     def test_tokens_not_issued_for_this_server_are_rejected(self):
+        import jwt
         issuer = self.idp.RequestHandlerClass.issuer
         no_actor = issuer.sign("user-demo", self.url, "x", 60, scope="tools.read", tenant_id="tenant-demo")
+        claims = jwt.decode(self.delegated(), options={"verify_signature": False})
+        not_access = jwt.encode(claims, issuer.key, algorithm="RS256", headers={"typ": "JWT", "kid": issuer.kid})
         tokens = {"platform user token": client.user_token(self.idp_url, "user-demo"),
-                  "other tool": self.delegated("urn:agent-platform:tool:tool-search"), "no actor": no_actor}
+                  "other tool": self.delegated("urn:agent-platform:tool:tool-search"), "no actor": no_actor,
+                  "not an access token": not_access}
         for label, token in tokens.items():
             with self.subTest(label):
                 status, _, _ = post_mcp(self.url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
@@ -161,14 +165,16 @@ class McpToolPathTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn("미지급", result["output"]["content"])
         records = self.mcp_records(trace)
-        self.assertEqual([(r["method"], r["name"], r["subject"], r["actor"]) for r in records],
-                         [("tools/call", "invoice-lookup", "user-demo", AGENT)])
+        self.assertEqual([(r["method"], r["name"], r["subject"], r["actor"], r["scope"]) for r in records],
+                         [("tools/call", "invoice-lookup", "user-demo", AGENT, "tools.read")])  # 도구에 필요한 scope만
 
     # 도구 경로에 위임 토큰 없이, 또는 정문용 사용자 토큰을 그대로 실어 MCP 도구를 부르면 403이고 MCP 서버는 도구를 실행하지 않는다.
     def test_tool_route_needs_delegated_token(self):
         ref = load_ref()
         user = client.user_token(self.stack.urls["idp"], "user-demo")
-        for label, headers in (("missing", {}), ("platform token", {"Authorization": "Bearer " + user})):
+        cases = (("missing", {}, "Delegated token is required for this tool"),
+                 ("platform token", {"Authorization": "Bearer " + user}, "Tool rejected the delegated token"))
+        for label, headers, detail in cases:
             with self.subTest(label):
                 trace = run.new_traceparent()
                 body = {"invocationId": "inv-" + uuid.uuid4().hex, "toolId": "invoice-lookup", "version": "1.0.0",
@@ -177,7 +183,7 @@ class McpToolPathTests(unittest.TestCase):
                 status, _, problem = call_json("POST", self.stack.urls["tool-route"] + "/v1/tool-invocations", body,
                                                {SIGNATURE_HEADER: sign(self.stack.internal_key, body), "traceparent": trace,
                                                 **headers})
-                self.assertEqual((status, problem["code"]), (403, "FORBIDDEN"))
+                self.assertEqual((status, problem["code"], problem["detail"]), (403, "FORBIDDEN", detail))
                 self.assertEqual(self.mcp_records(trace), [])
 
 

@@ -15,8 +15,10 @@ Agent Gateway의 모델 경로와 도구 경로를 각각 별도 HTTP 서비스�
                                         └ PostgreSQL Task (tasks)
                                         ├→ Agent Gateway 모델 경로 → 가짜 모델
                                         │   impl/gateway/model_route.py   impl/fakes/fake_model.py
-                                        └→ Agent Gateway 도구 경로 → 가짜 도구 (tool-search 읽기, tool-ticket 쓰기)
-                                            impl/gateway/tool_route.py    impl/fakes/fake_tool.py
+                                        └→ Agent Gateway 도구 경로 ─┬→ 가짜 도구 (tool-search 읽기, tool-ticket 쓰기)
+                                            impl/gateway/tool_route.py │   impl/fakes/fake_tool.py
+                                                                       └→ 청구서 조회 MCP 서버 (invoice-lookup, 위임 토큰)
+                                                                           impl/tools/invoice_mcp.py
                                             └ PostgreSQL effect ledger (impl/gateway/ledger.py)
                                             (도구 경로는 같은 DB를 쓰는 worker 2개: tool-route, tool-route-2)
 ```
@@ -43,7 +45,7 @@ upstream 실패는 시간 초과 504, 연결 실패 503 `UPSTREAM_UNAVAILABLE`, 
 
 ## 스켈레톤 지도 (K0)
 
-[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent 등록(K1), 토큰 발급(K3), Agent 호출(K2), 실행(K4), Agent Gateway(S0~S6b) 단계가 초록이고, 나머지 5단계는 섹션 K5~K9에서 하나씩 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
+[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent 등록(K1), 토큰 발급(K3), Agent 호출(K2), 실행(K4), Agent Gateway(S0~S6b), 도구 호출(K5) 단계가 초록이고, 나머지 4단계는 섹션 K6~K9에서 하나씩 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
 
 서비스끼리 주고받는 형식은 표준을 따른다. 따르는 표준과 버전은 [STANDARDS.md](STANDARDS.md)에 고정한다. 거부·장애 시나리오에는 막는 위험의 OWASP Agentic Top 10 번호(`owasp`)를 붙이고, `make scenarios` 표와 `make demo` 화면에 함께 보인다.
 
@@ -74,6 +76,14 @@ PostgreSQL 표 `agent_cards`에 (이름, 버전)마다 한 줄이다. 새 버전
 교환은 사용자가 가진 scope 안에서만 해 준다(넓으면 `invalid_scope`). actor가 없거나 사람 토큰이면, subject가 변조됐거나 이미 교환한 위임 토큰이면 거부한다. 오류는 RFC 6749의 `{"error", "error_description"}`이다.
 
 정문 API는 Bearer 토큰의 서명, 발급자, 대상(`agent-platform`), 만료, 필수 클레임을 검증한다. 토큰이 없거나 변조·만료됐거나, 도구용 위임 토큰처럼 대상이 다르면 401(`WWW-Authenticate: Bearer`)이다. tenant는 본문이 아니라 토큰이 정하므로, 본문의 `context.tenantId`가 토큰의 `tenant_id`와 다르면 403이다.
+
+## Agent Tools (K5)
+
+`impl/tools/invoice_mcp.py`는 공식 MCP Python SDK(`mcp` 2.3.0)로 만든 청구서 조회 MCP 서버다. MCP 2026-07-28의 무상태 Streamable HTTP(세션 없음, 요청 하나에 응답 하나)로 `POST /mcp`에서 받고, 도구는 `invoice-lookup`(읽기, `{"query": "INV-2026-001"}`) 하나다. 2026-07-28 요청의 `Mcp-Method`·`Mcp-Name` 헤더가 본문과 다르면 SDK가 400으로 거부한다.
+
+이 서버는 OAuth resource server다. 토큰은 IdP의 JWKS로 검증하고, 대상(`aud`)이 이 서버의 엔드포인트 URL이고 대신 일하는 Agent(`act`)가 적힌 위임 토큰만 받는다. 정문 API용 사용자 토큰을 그대로 내면 대상이 달라 401이다(token passthrough 금지). 토큰이 없으면 401과 `WWW-Authenticate`의 `resource_metadata`, `tools.read`가 없으면 403 `insufficient_scope`다. RFC 9728 Protected Resource Metadata는 `/.well-known/oauth-protected-resource/mcp`에 있다.
+
+흐름은 이렇다. 정문 API는 검증한 사용자 토큰을 Runtime 실행 요청에 함께 보낸다(서명한 내부 구간). Agent(`invoice-summary`)가 청구서 번호로 `invoice-lookup`을 부르면, Runtime이 그 사용자 토큰(subject)과 Agent의 workload 토큰(actor)으로 RFC 8693 토큰 교환을 해서 대상이 그 MCP 서버 하나이고 scope가 `tools.read`인 60초짜리 위임 토큰을 받는다. 이 토큰을 도구 경로에 `Authorization`으로 보내고, 도구 경로는 승인·멱등성·감사를 거친 뒤 공식 SDK 클라이언트로 MCP 서버의 `tools/call`을 부른다. 도구 경로는 위임 토큰이 없으면 MCP 서버를 부르지 않고 403, MCP 서버가 거부해도 403이다. MCP 서버의 `/_audit`에는 호출마다 사용자(`sub`), Agent(`act`), tenant, scope, 라우팅 헤더가 남는다.
 
 ## Agent Runtime (K4)
 
@@ -144,7 +154,9 @@ make skeleton                  # 관통 시나리오 10단계가 어디까지 �
 - Agent는 모두 Runtime 프로세스 하나에서 돈다. 정문 API와는 분리되지만 Agent끼리는 분리되지 않는다. 실제는 Agent마다 컨테이너나 microVM이다.
 - Runtime은 동기 실행만 한다. Task는 기록만 하고, 앱이 Task를 직접 조회하거나 취소하는 API(A2A `tasks/get`, `tasks/cancel`)와 `input-required` 같은 중간 상태는 아직 없다. contextId도 대화 묶음 없이 `invocationId`와 같다.
 - Runtime은 Agent 폴더를 로컬에서 읽는다. Registry에 등록된 버전을 배포 저장소에서 받아 오지 않는다.
-- 위임 토큰(RFC 8693)은 발급만 하고, 도구 경로는 아직 내부 HMAC 서명과 프로세스 안 Credential Broker를 쓴다. K5(MCP 도구)에서 도구 경로가 위임 토큰을 검증하게 바꾼다.
+- 위임 토큰은 MCP 도구(`invoice-lookup`)에만 쓴다. 기존 REST 가짜 도구(`tool-search`, `tool-ticket`)는 아직 내부 HMAC 서명과 프로세스 안 Credential Broker의 가짜 lease를 쓴다.
+- 도구 경로는 위임 토큰을 직접 검증하지 않고 MCP 서버(resource server)에 맡긴다. Gateway에서 먼저 검증하는 것(대상·act·만료)은 K6(Guardrails)의 도구 집행 지점에서 정한다.
+- MCP 서버는 도구 목록이 코드에 고정돼 있고, MCP Registry의 `server.json` 형식 등록은 아직 없다.
 - IdP stub의 사용자 로그인은 비밀번호 없는 password grant 흉내이고, workload 토큰은 attestation 없이 발급한다. 실제는 OIDC 로그인(Keycloak, Entra 등)과 SPIRE 같은 workload 발급자다.
 - pending을 죽은 것으로 보는 6초는 도구 경로의 upstream 상한(5초)에 묶인 코드 상수다. 상한을 설정으로 받게 되면 함께 옮긴다.
 - worker가 죽은 뒤 다음 요청이 올 때까지 pending은 그대로다. 요청 없이 정리하는 작업(sweeper)은 없다.

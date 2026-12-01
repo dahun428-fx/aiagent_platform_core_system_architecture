@@ -127,7 +127,7 @@ function renderFlow(services) {
     ["Platform APIs", services["platform-api"]],
     ["Agent Runtime", `${services["agent-runtime"] || ""} + PostgreSQL Task`],
     ["Agent Gateway", `모델 경로 ${services["model-route"] || ""}\n도구 경로 ${services["tool-route"] || ""} + PostgreSQL`],
-    ["가짜 upstream", `모델 ${services["fake-model"] || ""}\n도구 ${services["fake-tool"] || ""}`],
+    ["가짜 upstream·MCP", `모델 ${services["fake-model"] || ""}\n도구 ${services["fake-tool"] || ""}\nMCP ${services["invoice-mcp"] || ""}`],
   ];
   const parts = [];
   hops.forEach(([name, where], i) => {

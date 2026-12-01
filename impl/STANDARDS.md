@@ -13,10 +13,11 @@
 | A2A 1.0 Agent Card | 1.0 | K1 Registry 항목 형식(공식 `a2a-sdk` 1.3.1의 `AgentCard` 타입으로 검사), 버전은 SemVer, K9 새 버전 등록 | 적용됨 (K1) |
 | A2A 1.0 Task | 1.0 | K4 Runtime의 실행 기록: `TaskState`(지금 쓰는 값 SUBMITTED, WORKING, COMPLETED, FAILED), 출력은 artifact, 공식 `a2a-sdk` 1.3.1의 `Task` 타입으로 검사 | 적용됨 (K4) |
 | OAuth 2.0 / OIDC, JWT (RFC 7519), RFC 9068 JWT access token | RFC | K3 사람·workload 토큰(`PyJWT` 2.15.1, RS256, JWKS 검증), 토큰 엔드포인트 오류는 RFC 6749 | 적용됨 (K3) |
-| RFC 8693 토큰 교환, RFC 8707 resource indicator | RFC | K3 IdP stub의 토큰 교환: `act` 클레임으로 위임, `aud`는 도구 하나로 한정, 60초. 도구 경로의 검증은 K5 | 발급 적용됨 (K3) |
+| RFC 8693 토큰 교환, RFC 8707 resource indicator | RFC | K3 IdP stub의 토큰 교환: `act` 클레임으로 위임, `aud`는 도구 하나로 한정, 60초. K5에서 Runtime이 MCP 도구마다 교환하고 MCP 서버가 검증 | 적용됨 (K3, K5) |
+| RFC 9728 OAuth Protected Resource Metadata | RFC | K5 MCP 서버의 `/.well-known/oauth-protected-resource/mcp`, 401의 `WWW-Authenticate: resource_metadata` | 적용됨 (K5) |
 | SPIFFE ID | 형식만 | K3 Agent workload ID `spiffe://agent-platform.local/agent/<name>` (SPIRE는 띄우지 않음) | 적용됨 (K3) |
 | IETF draft-ietf-wimse-aims | 초안 | K3 설계 기준: 사람·workload·위임 신원 분리, 정적 API 키 금지 | 설계 기준 (K3) |
-| MCP 2026-07-28 | 2026-07-28 | K5 도구 서버: 공식 Python SDK, Streamable HTTP, 무상태, `Mcp-Method`·`Mcp-Name` 헤더, token passthrough 금지 | K5에서 |
+| MCP 2026-07-28 | 2026-07-28 | K5 청구서 조회 MCP 서버: 공식 Python SDK `mcp` 2.3.0, Streamable HTTP, 무상태, `Mcp-Method`·`Mcp-Name` 헤더(본문과 다르면 400), token passthrough 금지(대상이 이 서버인 위임 토큰만) | 적용됨 (K5) |
 | OPA 정책 결정 API 형식 | 형식만 | K6 공통 검사 서비스: `input` → `{allow, reasons}` | K6에서 |
 | OWASP Agentic Top 10 (OWASP Top 10 for Agentic Applications 2026) | 2026 | 시나리오의 위험 번호 태그, K6 검사 항목 | 태그 적용됨 |
 | OWASP MCP Top 10 | 현재판 | K5·K6 도구 쪽 검사 항목 | K5·K6에서 |

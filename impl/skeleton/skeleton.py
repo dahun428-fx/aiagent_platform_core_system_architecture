@@ -30,6 +30,7 @@ from stack import Stack  # noqa: E402
 JOURNEY = HERE / "journey.json"
 LABELS = {"green": "초록", "red": "빨강", "missing": "아직 없음"}
 TOOL = "urn:agent-platform:tool:tool-search"  # 위임 토큰을 쓸 도구 하나(RFC 8707 resource)
+WORKLOAD = "spiffe://agent-platform.local/agent/invoice-summary"  # invoice-summary Agent의 workload ID(SPIFFE)
 RUN_STATES = ["TASK_STATE_SUBMITTED", "TASK_STATE_WORKING", "TASK_STATE_COMPLETED"]  # 성공한 실행이 거치는 A2A 1.0 TaskState
 INVOICE = "청구서 INV-2026-001 / 거래처 한빛상사 / 합계 1,250,000원 / 지급 기한 2026-12-31"  # 관통 시나리오의 입력
 
@@ -141,6 +142,30 @@ def check_run(stack, step):
     return True, f"Task {task_id[:12]}… " + " → ".join(s.removeprefix("TASK_STATE_") for s in history) + ", Runtime 프로세스에서 실행"
 
 
+# tool 단계: 정문 API로 invoice-summary를 호출하면 Agent가 청구서 조회 도구(MCP 서버)를 부르고, 결과에 도구만 아는 지급 상태가 들어간다.
+# MCP 서버의 감사 기록으로 tools/call invoice-lookup을 받았고, 받은 토큰의 주체가 사용자(user-demo)이고 대신 일한 Agent(act)가
+# invoice-summary인지(위임 토큰) 본다. 토큰 없이 MCP 서버를 직접 부르면 401이어야 한다.
+def check_tool(stack, step):
+    auth = {"Authorization": "Bearer " + client.user_token(stack.urls["idp"], "user-demo")}
+    body = {**load_ref().load("invocation"), "input": {"type": "message", "content": INVOICE}}
+    trace = run.new_traceparent()
+    status, _, result = call_json("POST", stack.urls["platform-api"] + "/v1/agents/invoice-summary/invocations", body,
+                                  {**auth, "Idempotency-Key": "skeleton-" + uuid.uuid4().hex, "traceparent": trace})
+    if status != 200:
+        return False, f"invoice-summary 호출 실패: {status}"
+    if "미지급" not in result["output"]["content"]:
+        return False, "결과에 청구서 조회 도구가 준 지급 상태가 없다"
+    calls = [(r.get("method"), r.get("name"), r.get("subject"), r.get("actor"))
+             for r in run.trace_records(stack, "invoice-mcp", trace.split("-")[1])]
+    if calls != [("tools/call", "invoice-lookup", "user-demo", WORKLOAD)]:
+        return False, f"MCP 서버가 위임 토큰으로 invoice-lookup을 한 번 받지 않았다: {calls}"
+    unauthenticated = call_json("POST", stack.urls["invoice-mcp"] + "/mcp", {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                                {"Accept": "application/json, text/event-stream"})[0]
+    if unauthenticated != 401:
+        return False, f"토큰 없이 MCP 서버를 불렀는데 401이 아니다: {unauthenticated}"
+    return True, "MCP tools/call invoice-lookup, 위임 토큰(sub user-demo, act invoice-summary), 토큰 없으면 401"
+
+
 # gateway 단계: 이 단계에 적힌 기존 시나리오(정상 호출, 도구 쓰는 Agent, 승인된 쓰기)가 모두 통과해야 한다.
 # (통과 여부, 한 줄 설명)을 돌려준다.
 def check_gateway(stack, step):
@@ -155,7 +180,7 @@ def check_gateway(stack, step):
 
 # 단계 id → 확인 함수. 여기에 없는 단계는 아직 만들지 않은 것이다.
 CHECKS = {"register": check_register, "token": check_token, "invoke": check_invoke, "run": check_run,
-          "gateway": check_gateway}
+          "gateway": check_gateway, "tool": check_tool}
 
 
 # 스택을 새로 띄워 단계마다 확인하고, 끝나면 스택을 끈다. 단계마다 {id, title, layer, section, standard, state, detail}.
