@@ -1,0 +1,55 @@
+{
+  "name": "agent-demo",
+  "description": "받은 메시지를 모델 경로로 보내 그대로 답한다(Gateway 시나리오용 참조 Agent).",
+  "supportedInterfaces": [
+    {
+      "url": "http://127.0.0.1/a2a/agent-demo",
+      "protocolBinding": "JSONRPC",
+      "protocolVersion": "1.0"
+    }
+  ],
+  "provider": {
+    "organization": "Agent Platform 예제",
+    "url": "https://example.com"
+  },
+  "version": "0.1.0",
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false
+  },
+  "securitySchemes": {
+    "platformToken": {
+      "httpAuthSecurityScheme": {
+        "scheme": "Bearer",
+        "bearerFormat": "JWT"
+      }
+    }
+  },
+  "securityRequirements": [
+    {
+      "schemes": {
+        "platformToken": {
+          "list": [
+            "agents.invoke"
+          ]
+        }
+      }
+    }
+  ],
+  "defaultInputModes": [
+    "text/plain"
+  ],
+  "defaultOutputModes": [
+    "text/plain"
+  ],
+  "skills": [
+    {
+      "id": "echo",
+      "name": "메시지 응답",
+      "description": "받은 메시지에 모델 답을 돌려준다.",
+      "tags": [
+        "echo"
+      ]
+    }
+  ]
+}

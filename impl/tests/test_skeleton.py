@@ -15,7 +15,7 @@ import run  # noqa: E402
 # 관통 시나리오의 단계 순서. 섹션 K1~K9가 하나씩 채운다(Gateway 단계는 S0~S6b로 이미 있다).
 STEPS = ["register", "token", "invoke", "run", "gateway", "tool", "guard", "trace", "evaluate", "tune"]
 # 지금까지 만든 단계. 섹션이 끝날 때마다 하나씩 늘어난다.
-BUILT = {"register", "gateway"}
+BUILT = {"register", "invoke", "gateway"}
 # OWASP Top 10 for Agentic Applications 2026의 위험 번호
 OWASP_IDS = {f"ASI{n:02d}" for n in range(1, 11)}
 
@@ -99,6 +99,42 @@ class SkeletonRunTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertFalse(passed)
 
+    # invoke 단계는 고장 난 정문 API를 통과시키지 않는다. 고장 하나씩만 심은 가짜 정문 API를 띄워 확인 함수만 본다:
+    # 호출 실패, 다시 읽은 결과가 호출 응답과 다름, 등록되지 않은 Agent도 200으로 호출됨.
+    def test_invoke_check_catches_each_broken_platform(self):
+        import threading
+        from common import JsonHandler, serve
+        import skeleton
+        result = {"invocationId": "inv-1", "agentVersion": "1.0.0", "status": "succeeded",
+                  "output": {"type": "message", "content": "ok"}}
+        broken = {"invoke fails": {"invoke": 500}, "different result": {"stored": {**result, "status": "failed"}},
+                  "unregistered allowed": {"unregistered": 200}}
+        for label, fault in broken.items():
+
+            class FakePlatform(JsonHandler):
+                # invoice-summary 호출은 fault["invoke"](기본 200), 그 밖의 Agent는 fault["unregistered"](기본 404)
+                def do_POST(self):
+                    self.read_json()
+                    if "/invoice-summary/" in self.path:
+                        self.send_json(fault.get("invoke", 200), result)
+                    else:
+                        self.send_json(fault.get("unregistered", 404), {"code": "NOT_FOUND"})
+
+                # 결과 다시 읽기는 fault["stored"](기본 호출 응답과 같은 결과)
+                def do_GET(self):
+                    self.send_json(200, fault.get("stored", result))
+
+            server = serve(FakePlatform, 0)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                stack = type("FakeStack", (), {"urls": {"platform-api": f"http://127.0.0.1:{server.server_address[1]}"}})
+                passed, _ = skeleton.check_invoke(stack, {"id": "invoke"})
+            finally:
+                server.shutdown()
+                server.server_close()
+            with self.subTest(label):
+                self.assertFalse(passed)
+
     # 확인 함수가 실패를 돌려준 단계는 빨강이다(스택은 띄우지 않고 가짜로 바꿔 빠르게 본다).
     def test_failing_check_turns_red(self):
         import contextlib
@@ -106,6 +142,7 @@ class SkeletonRunTests(unittest.TestCase):
         import skeleton
         with mock.patch.object(skeleton, "Stack", contextlib.nullcontext), \
                 mock.patch.dict(skeleton.CHECKS, {"register": lambda stack, step: (True, "정상"),
+                                                  "invoke": lambda stack, step: (True, "정상"),
                                                   "gateway": lambda stack, step: (False, "고장")}):
             results = skeleton.run_journey()
         gateway = next(r for r in results if r["id"] == "gateway")

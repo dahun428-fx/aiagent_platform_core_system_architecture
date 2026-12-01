@@ -1,0 +1,147 @@
+"""K2 Agent Platform APIs: 정문 API는 Registry에 등록된 Agent만 호출하고, Agent 조회와 호출 결과 조회를 제공한다.
+
+등록되지 않은 Agent 호출(404)은 scenarios.json의 platform-unregistered-agent 시나리오가 본다.
+"""
+import sys
+import threading
+import unittest
+import uuid
+from pathlib import Path
+
+IMPL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(IMPL))
+sys.path.insert(0, str(IMPL / "scenarios"))
+
+from common import call_json, load_ref  # noqa: E402
+import run  # noqa: E402
+from stack import Stack  # noqa: E402
+
+AUTH = {"Authorization": "Bearer mock-user"}
+
+
+class PlatformApiTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.stack = Stack().__enter__()
+        cls.api = cls.stack.urls["platform-api"]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.stack.close()
+
+    # 앱처럼 Agent를 호출한다. 멱등성 키는 호출마다 새로 만든다.
+    def invoke(self, agent_id, headers=None):
+        return call_json("POST", f"{self.api}/v1/agents/{agent_id}/invocations", load_ref().load("invocation"),
+                         {**AUTH, "Idempotency-Key": "test-" + uuid.uuid4().hex, **(headers or {})})
+
+    # Agent 조회: 등록된 Agent는 Registry의 Agent Card(A2A 1.0)를 그대로, 등록되지 않은 Agent는 404 Problem.
+    def test_agent_lookup_returns_registered_card(self):
+        status, _, card = call_json("GET", f"{self.api}/v1/agents/agent-demo", headers=AUTH)
+        self.assertEqual((status, card["name"]), (200, "agent-demo"))
+        trace = run.new_traceparent()
+        status, _, problem = call_json("GET", f"{self.api}/v1/agents/my-message-agent", headers={**AUTH, "traceparent": trace})
+        self.assertEqual((status, problem["code"], problem["traceId"]), (404, "NOT_FOUND", trace.split("-")[1]))
+
+    # 호출 결과 조회: 호출 응답의 invocationId로 같은 결과를 다시 읽는다. 다른 Agent 아래나 없는 id는 404.
+    def test_invocation_result_can_be_read_back(self):
+        status, _, result = self.invoke("agent-demo")
+        self.assertEqual(status, 200)
+        path = f"/invocations/{result['invocationId']}"
+        status, _, stored = call_json("GET", f"{self.api}/v1/agents/agent-demo{path}", headers=AUTH)
+        self.assertEqual((status, stored), (200, result))
+        for url in (f"{self.api}/v1/agents/my-tool-agent{path}", f"{self.api}/v1/agents/agent-demo/invocations/inv-none"):
+            with self.subTest(url):
+                self.assertEqual(call_json("GET", url, headers=AUTH)[0], 404)
+
+    # 조회도 정문 API이므로 인증이 필요하다. 토큰이 없으면 401.
+    def test_lookups_require_authentication(self):
+        for path in ("/v1/agents/agent-demo", "/v1/agents/agent-demo/invocations/inv-none"):
+            with self.subTest(path):
+                status, _, problem = call_json("GET", self.api + path)
+                self.assertEqual((status, problem["code"]), (401, "UNAUTHENTICATED"))
+
+    # 호출도 인증부터 본다. 토큰이 없으면 등록 여부와 상관없이 401이라, 어떤 Agent가 등록됐는지 드러나지 않는다.
+    def test_invoke_checks_authentication_before_registry(self):
+        for agent_id in ("agent-demo", "my-message-agent"):
+            with self.subTest(agent_id):
+                status, _, problem = call_json("POST", f"{self.api}/v1/agents/{agent_id}/invocations",
+                                               load_ref().load("invocation"), {"Idempotency-Key": "test-" + uuid.uuid4().hex})
+                self.assertEqual((status, problem["code"]), (401, "UNAUTHENTICATED"))
+
+    # Request-Timeout-Ms가 1 이상의 정수가 아니면 422로 거부한다(계약 0.2.0, 모델 경로와 같은 규칙).
+    def test_invalid_timeout_header_is_rejected(self):
+        for value in ("0", "-5", "1.5", "soon"):
+            with self.subTest(value):
+                status, _, problem = self.invoke("agent-demo", {"Request-Timeout-Ms": value})
+                self.assertEqual((status, problem["code"]), (422, "VALIDATION_ERROR"))
+
+    # traceparent 없이 오면 새로 만들고, 응답 헤더와 결과에 같은 값을 담는다(W3C Trace Context).
+    def test_missing_traceparent_is_generated(self):
+        status, headers, result = self.invoke("agent-demo")
+        echoed = {k.lower(): v for k, v in headers.items()}.get("traceparent")
+        self.assertEqual(status, 200)
+        self.assertRegex(echoed, r"^00-[0-9a-f]{32}-[0-9a-f]{16}-01$")
+        self.assertEqual(result["traceparent"], echoed)
+
+    # deadline은 요청이 들어온 순간부터다. Registry 확인에 걸린 시간도 앱이 준 시간(Request-Timeout-Ms)에 들어가므로,
+    # Registry가 느리면 앱의 시간 안에 504로 끝낸다(Registry 확인이 끝난 뒤에야 시계를 켜면 그만큼 늦어진다).
+    def test_deadline_includes_registry_lookup(self):
+        import time
+        import platform_api
+        from common import JsonHandler, serve
+
+        # 400ms 뒤에야 답하는 Registry
+        class SlowRegistry(JsonHandler):
+            def do_GET(self):
+                time.sleep(0.4)
+                self.send_json(200, {"name": "agent-demo"})
+
+        registry = serve(SlowRegistry, 0)
+        threading.Thread(target=registry.serve_forever, daemon=True).start()
+        self.addCleanup(registry.server_close)
+        self.addCleanup(registry.shutdown)
+        server = platform_api.make_server(self.stack.urls["model-route"], self.stack.urls["tool-route"],
+                                          f"http://127.0.0.1:{registry.server_address[1]}", self.stack.internal_key,
+                                          self.stack.database_url)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        started = time.monotonic()
+        status, _, problem = call_json("POST", f"http://127.0.0.1:{server.server_address[1]}/v1/agents/agent-demo/invocations",
+                                       load_ref().load("invocation"),
+                                       {**AUTH, "Idempotency-Key": "test-slow-registry", "Request-Timeout-Ms": "200"})
+        self.assertEqual((status, problem["code"]), (504, "UPSTREAM_TIMEOUT"))
+        self.assertLess(time.monotonic() - started, 0.39)
+
+    # Registry가 앱의 시간이 남았는데도 답하지 않으면(Registry 대기 상한 2초) 시간 초과가 아니라 Registry 장애라 503이다.
+    # Windows는 닫힌 포트에 연결할 때 거부당하기까지 약 2초를 다시 시도하므로 연결 실패가 이 경우로 나타난다.
+    def test_silent_registry_is_503_when_time_is_left(self):
+        import socket
+        import platform_api
+        silent = socket.create_server(("127.0.0.1", 0))  # 연결은 받지만 아무 답도 하지 않는 서버
+        self.addCleanup(silent.close)
+        server = platform_api.make_server(self.stack.urls["model-route"], self.stack.urls["tool-route"],
+                                          f"http://127.0.0.1:{silent.getsockname()[1]}", self.stack.internal_key,
+                                          self.stack.database_url)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        status, _, problem = call_json("POST", f"http://127.0.0.1:{server.server_address[1]}/v1/agents/agent-demo/invocations",
+                                       load_ref().load("invocation"), {**AUTH, "Idempotency-Key": "test-silent"}, timeout=10)
+        self.assertEqual((status, problem["code"]), (503, "UPSTREAM_UNAVAILABLE"))
+
+    # Registry에 연결이 안 되면 등록 여부를 모르므로 호출하지 않고 503.
+    def test_unreachable_registry_is_503(self):
+        import platform_api
+        server = platform_api.make_server(self.stack.urls["model-route"], self.stack.urls["tool-route"], "http://127.0.0.1:9",
+                                          self.stack.internal_key, self.stack.database_url)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        status, _, problem = call_json("POST", f"http://127.0.0.1:{server.server_address[1]}/v1/agents/agent-demo/invocations",
+                                       load_ref().load("invocation"), {**AUTH, "Idempotency-Key": "test-unreachable"})
+        self.assertEqual((status, problem["code"]), (503, "UPSTREAM_UNAVAILABLE"))
+
+
+if __name__ == "__main__":
+    unittest.main()
