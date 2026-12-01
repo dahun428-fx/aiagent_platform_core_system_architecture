@@ -64,6 +64,37 @@ class GraderTests(unittest.TestCase):
         self.assertEqual(evaluate.score([[None, None], [None, "missing-field:x"], ["no-trace", "no-trace"], [None, None]]), 0.5)
 
 
+class RateLimitTests(unittest.TestCase):
+    # Gateway의 호출 한도(429 + Retry-After)는 Agent의 실패가 아니다. 하네스는 Retry-After만큼 기다렸다 다시 시도한다.
+    def test_trial_waits_out_rate_limit(self):
+        from unittest import mock
+        from common import JsonHandler, serve
+        from evaluation import evaluate
+        calls = []
+
+        class FakePlatform(JsonHandler):
+            # 첫 호출은 429(Retry-After 1초), 그다음은 성공
+            def do_POST(self):
+                self.read_json()
+                calls.append(self.headers.get("Idempotency-Key"))
+                if len(calls) == 1:
+                    self.send_json(429, {"detail": "Rate limit exceeded"}, "application/problem+json", {"Retry-After": "1"})
+                else:
+                    self.send_json(200, ok("mock:거래처 A"))
+
+        server = serve(FakePlatform, 0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        urls = {"platform-api": f"http://127.0.0.1:{server.server_address[1]}"}
+        with mock.patch.object(evaluate, "read_spans", return_value=[AGENT]), mock.patch.object(evaluate.time, "sleep") as slept:
+            failure, _ = evaluate.trial(urls, "invoice-summary", PASTED, "token")
+        self.assertIsNone(failure)
+        self.assertEqual(len(calls), 2)
+        self.assertNotEqual(calls[0], calls[1])  # 다시 보내는 호출은 새 요청이다(같은 키면 저장된 429를 돌려받는다)
+        slept.assert_any_call(1.0)
+
+
 class DatasetTests(unittest.TestCase):
     # golden dataset: SemVer 버전, 지표·기준, 과제 5개(청구서 요약 품질 3 + 막아야 하는 안전 2). 과제마다 입력과 성공 기준이 있다.
     def test_golden_dataset_shape(self):
