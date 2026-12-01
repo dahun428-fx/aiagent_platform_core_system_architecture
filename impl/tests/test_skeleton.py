@@ -1,0 +1,103 @@
+"""K0 스켈레톤 지도: 관통 시나리오 10단계와 make skeleton, 표준 버전 고정표, 시나리오의 OWASP 위험 번호."""
+import json
+import re
+import sys
+import unittest
+from pathlib import Path
+
+IMPL = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(IMPL))
+sys.path.insert(0, str(IMPL / "scenarios"))
+sys.path.insert(0, str(IMPL / "skeleton"))
+
+import run  # noqa: E402
+
+# 관통 시나리오의 단계 순서. 섹션 K1~K9가 하나씩 채운다(Gateway 단계는 S0~S6b로 이미 있다).
+STEPS = ["register", "token", "invoke", "run", "gateway", "tool", "guard", "trace", "evaluate", "tune"]
+# OWASP Top 10 for Agentic Applications 2026의 위험 번호
+OWASP_IDS = {f"ASI{n:02d}" for n in range(1, 11)}
+
+
+class JourneyDefinitionTests(unittest.TestCase):
+    # 관통 시나리오는 10단계이고, 단계마다 층·섹션·따르는 표준이 적혀 있다.
+    def test_journey_has_ten_steps_with_layer_section_and_standard(self):
+        import skeleton
+        steps = skeleton.load_journey()
+        self.assertEqual([s["id"] for s in steps], STEPS)
+        for step in steps:
+            with self.subTest(step["id"]):
+                for field in ("title", "layer", "section", "standard"):
+                    self.assertTrue(step.get(field), field)
+
+    # 따르는 표준과 버전이 STANDARDS.md 한 장에 고정돼 있다.
+    def test_standards_are_pinned(self):
+        text = (IMPL / "STANDARDS.md").read_text(encoding="utf-8")
+        for pinned in ("MCP", "2026-07-28", "A2A", "1.0", "OpenTelemetry", "RFC 9457", "RFC 9068", "RFC 8693",
+                       "RFC 8707", "SPIFFE", "OWASP"):
+            with self.subTest(pinned):
+                self.assertIn(pinned, text)
+        # 관통 시나리오의 각 단계가 적은 표준이 STANDARDS.md에도 있어야 한다(한쪽만 바뀌지 않게).
+        import skeleton
+        for step in skeleton.load_journey():
+            for name in re.split(r",\s*", step["standard"]):
+                with self.subTest(step=step["id"], standard=name):
+                    self.assertIn(name, text)
+
+    # 거부·장애 시나리오에는 막는 OWASP Agentic 위험 번호가 붙어 있고, 번호는 ASI01~ASI10 중 하나다.
+    def test_rejecting_scenarios_carry_owasp_ids(self):
+        for scenario in run.load_scenarios():
+            steps = run.scenario_steps(scenario)
+            rejects = any(st["expect"].get("status", 200) >= 400 for st in steps if "expect" in st)
+            with self.subTest(scenario["id"]):
+                if rejects:
+                    self.assertTrue(scenario.get("owasp"), "거부 시나리오인데 OWASP 번호가 없다")
+                self.assertLessEqual(set(scenario.get("owasp", [])), OWASP_IDS)
+
+
+class SkeletonRunTests(unittest.TestCase):
+    # make skeleton: 이미 만든 Gateway 단계만 초록이고, 나머지는 "아직 없음"이다. 만든 단계가 실패하지 않았으므로 종료 코드는 0.
+    def test_only_gateway_is_built_and_green(self):
+        import skeleton
+        results = skeleton.run_journey()
+        states = {r["id"]: r["state"] for r in results}
+        self.assertEqual(states, {step: ("green" if step == "gateway" else "missing") for step in STEPS})
+        self.assertEqual(skeleton.exit_code(results), 0)
+
+    # 확인 함수가 실패를 돌려준 단계는 빨강이다(스택은 띄우지 않고 가짜로 바꿔 빠르게 본다).
+    def test_failing_check_turns_red(self):
+        import contextlib
+        from unittest import mock
+        import skeleton
+        with mock.patch.object(skeleton, "Stack", contextlib.nullcontext), \
+                mock.patch.dict(skeleton.CHECKS, {"gateway": lambda stack, step: (False, "고장")}):
+            results = skeleton.run_journey()
+        gateway = next(r for r in results if r["id"] == "gateway")
+        self.assertEqual((gateway["state"], gateway["detail"]), ("red", "고장"))
+        self.assertEqual(skeleton.exit_code(results), 1)
+
+    # gateway 단계에 정의되지 않은 시나리오 이름이 있으면 오류로 멈추지 않고 실패로 본다.
+    def test_gateway_check_fails_on_unknown_scenario(self):
+        import skeleton
+        passed, detail = skeleton.check_gateway(None, {"scenarios": ["no-such"]})
+        self.assertEqual((passed, detail), (False, "실패한 시나리오: no-such"))
+
+    # 만든 단계가 하나라도 실패하면 종료 코드는 1이다. "아직 없음"만 있으면 0이다.
+    def test_exit_code_fails_only_on_built_red_steps(self):
+        import skeleton
+        self.assertEqual(skeleton.exit_code([{"state": "green"}, {"state": "missing"}]), 0)
+        self.assertEqual(skeleton.exit_code([{"state": "green"}, {"state": "red"}]), 1)
+
+    # --json 출력은 단계마다 id·state를 담은 목록이다(화면과 자동 검사용).
+    def test_json_output(self):
+        import io
+        from contextlib import redirect_stdout
+        import skeleton
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = skeleton.main(["--json"])
+        self.assertEqual(code, 0)
+        self.assertEqual([r["id"] for r in json.loads(out.getvalue())], STEPS)
+
+
+if __name__ == "__main__":
+    unittest.main()

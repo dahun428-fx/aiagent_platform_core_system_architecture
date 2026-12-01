@@ -44,6 +44,7 @@ button:disabled { opacity: .55; cursor: progress; }
 .card-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .card-head h2 { flex: 1 1 200px; }
 .slice { font-size: 12px; font-weight: 700; color: var(--accent); border: 1px solid var(--accent); border-radius: 4px; padding: 0 6px; }
+.slice.owasp { color: #8a5a00; border-color: #8a5a00; }
 .meta { color: var(--muted); font-size: 13px; margin-top: 6px; }
 code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
 code { background: var(--code); padding: 1px 5px; border-radius: 4px; word-break: break-all; }
@@ -241,7 +242,7 @@ function renderScenarios() {
                    : el("span", { class: "pill wait" }, "대기");
     const btn = el("button", { class: "secondary", type: "button", "data-run": s.id }, r ? "다시 실행" : "실행");
     return el("article", { class: "panel", id: `scenario-${s.id}` },
-      el("div", { class: "card-head" }, el("span", { class: "slice" }, s.slice || "-"), el("h2", {}, s.title), pill, btn),
+      el("div", { class: "card-head" }, el("span", { class: "slice" }, s.slice || "-"), ...(s.owasp || []).map(id => el("span", { class: "slice owasp", title: "OWASP Agentic Top 10 위험 번호" }, id)), el("h2", {}, s.title), pill, btn),
       requestSummary(s), expectSummary(s),
       r ? renderResult(r) : null,
       state.errors && state.errors[s.id] ? el("p", { class: "error" }, state.errors[s.id]) : null);

@@ -1,0 +1,91 @@
+{
+  "version": 1,
+  "agent": "invoice-summary",
+  "steps": [
+    {
+      "id": "register",
+      "title": "Agent 등록",
+      "layer": "Agent Factory",
+      "section": "K1",
+      "standard": "A2A 1.0 Agent Card",
+      "goal": "invoice-summary v1을 Registry에 등록하고 Agent Card로 조회한다"
+    },
+    {
+      "id": "token",
+      "title": "토큰 발급",
+      "layer": "Agent Identity",
+      "section": "K3",
+      "standard": "RFC 9068, RFC 8693, SPIFFE",
+      "goal": "앱 사용자 토큰을 받고, Agent workload 토큰과 도구용 위임 토큰으로 바꾼다"
+    },
+    {
+      "id": "invoke",
+      "title": "Agent 호출",
+      "layer": "Agent Platform APIs",
+      "section": "K2",
+      "standard": "RFC 9457, W3C Trace Context",
+      "goal": "등록된 Agent만 정문 API로 호출된다"
+    },
+    {
+      "id": "run",
+      "title": "실행",
+      "layer": "Agent Runtime",
+      "section": "K4",
+      "standard": "A2A 1.0 Task",
+      "goal": "별도 Runtime 프로세스가 실행하고 Task 상태가 기록된다"
+    },
+    {
+      "id": "gateway",
+      "title": "모델·도구 관문",
+      "layer": "Agent Gateway",
+      "section": "S0~S6b",
+      "standard": "계약 0.2.0",
+      "goal": "모델·도구 호출이 모두 Gateway를 거친다",
+      "scenarios": [
+        "normal-call",
+        "tool-agent",
+        "write-approved"
+      ]
+    },
+    {
+      "id": "tool",
+      "title": "도구 호출",
+      "layer": "Agent Tools",
+      "section": "K5",
+      "standard": "MCP 2026-07-28",
+      "goal": "청구서 조회 도구를 MCP 서버로 부른다"
+    },
+    {
+      "id": "guard",
+      "title": "검사",
+      "layer": "Guardrails",
+      "section": "K6",
+      "standard": "OPA, OWASP Agentic Top 10",
+      "goal": "집행 지점 4곳에서 같은 검사 서비스가 막거나 통과시킨다"
+    },
+    {
+      "id": "trace",
+      "title": "추적",
+      "layer": "Agent Observability",
+      "section": "K7",
+      "standard": "OpenTelemetry GenAI",
+      "goal": "호출 하나의 전 경로가 trace 하나로 보인다"
+    },
+    {
+      "id": "evaluate",
+      "title": "평가",
+      "layer": "Agent Evaluation",
+      "section": "K8",
+      "standard": "evaluation.schema.json",
+      "goal": "trace와 golden dataset으로 점수와 실패 분류가 나온다"
+    },
+    {
+      "id": "tune",
+      "title": "튜닝",
+      "layer": "Agent Tuning",
+      "section": "K9",
+      "standard": "A2A 1.0 Agent Card",
+      "goal": "더 나은 v2 후보가 재평가를 통과하면 새 버전으로 등록된다"
+    }
+  ]
+}

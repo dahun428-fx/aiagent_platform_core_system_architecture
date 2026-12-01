@@ -1,0 +1,97 @@
+"""관통 시나리오(journey.json)를 새로 띄운 로컬 스택에 단계별로 확인하고, 10단계의 초록·빨강·아직 없음 표를 출력한다.
+
+python impl/skeleton/skeleton.py          표 출력
+python impl/skeleton/skeleton.py --json   같은 결과를 JSON으로 출력
+
+단계마다 결과는 셋 중 하나다.
+  green    만든 단계이고 확인을 통과했다
+  red      만든 단계인데 확인에 실패했다 → 종료 코드 1
+  missing  아직 만들지 않은 단계(확인 함수가 없다) → 종료 코드에 영향 없음
+섹션 K1~K9가 단계를 하나씩 만들 때마다 CHECKS에 그 단계의 확인 함수를 더한다.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE.parent / "scenarios"))
+import run  # noqa: E402
+from stack import Stack  # noqa: E402
+
+JOURNEY = HERE / "journey.json"
+LABELS = {"green": "초록", "red": "빨강", "missing": "아직 없음"}
+
+
+# 관통 시나리오의 단계 목록을 읽는다.
+def load_journey(path=JOURNEY):
+    return json.loads(Path(path).read_text(encoding="utf-8"))["steps"]
+
+
+# gateway 단계: 이 단계에 적힌 기존 시나리오(정상 호출, 도구 쓰는 Agent, 승인된 쓰기)가 모두 통과해야 한다.
+# (통과 여부, 한 줄 설명)을 돌려준다.
+def check_gateway(stack, step):
+    scenarios = {s["id"]: s for s in run.load_scenarios()}
+    # 정의에 없는 시나리오 이름도 실패로 본다(이름을 잘못 적어 확인을 건너뛰지 않게).
+    failed = [sid for sid in step["scenarios"]
+              if sid not in scenarios or not run.run_scenario(stack, scenarios[sid])["passed"]]
+    if failed:
+        return False, "실패한 시나리오: " + ", ".join(failed)
+    return True, "시나리오 통과: " + ", ".join(step["scenarios"])
+
+
+# 단계 id → 확인 함수. 여기에 없는 단계는 아직 만들지 않은 것이다.
+CHECKS = {"gateway": check_gateway}
+
+
+# 스택을 새로 띄워 단계마다 확인하고, 끝나면 스택을 끈다. 단계마다 {id, title, layer, section, standard, state, detail}.
+def run_journey(path=JOURNEY):
+    results = []
+    with Stack() as stack:
+        for step in load_journey(path):
+            check = CHECKS.get(step["id"])
+            if check is None:
+                state, detail = "missing", step["section"] + "에서 만든다: " + step["goal"]
+            else:
+                passed, detail = check(stack, step)
+                state = "green" if passed else "red"
+            results.append({k: step[k] for k in ("id", "title", "layer", "section", "standard")}
+                           | {"state": state, "detail": detail})
+    return results
+
+
+# 만든 단계가 하나라도 빨강이면 1, 아니면 0. "아직 없음"은 실패가 아니다(스켈레톤이 자라는 중).
+def exit_code(results):
+    return 1 if any(r["state"] == "red" for r in results) else 0
+
+
+# 터미널용 표: 단계마다 한 줄, 마지막에 개수를 센다.
+def print_table(results):
+    print(f"{'':3} {'결과':8} {'섹션':7} {'단계':12} {'층':20} 표준")
+    for number, r in enumerate(results, 1):
+        print(f"{number:>2}. {LABELS[r['state']]:8} {r['section']:7} {r['title']:12} {r['layer']:20} {r['standard']}")
+        print(f"{'':12}{r['detail']}")
+    counts = {state: sum(r["state"] == state for r in results) for state in LABELS}
+    print(f"\n초록 {counts['green']}개, 빨강 {counts['red']}개, 아직 없음 {counts['missing']}개")
+
+
+# make skeleton 의 진입점. Windows 터미널에서도 한글이 깨지지 않게 출력을 UTF-8로 맞춘다.
+def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args(argv)
+    results = run_journey()
+    if args.json:
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+    else:
+        print_table(results)
+    return exit_code(results)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
