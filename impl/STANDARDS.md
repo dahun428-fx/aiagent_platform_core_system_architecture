@@ -23,7 +23,7 @@
 | OpenTelemetry GenAI 시맨틱 규약 | K7에서 그때 릴리스 태그로 고정 | K7 span 이름(`invoke_agent`, `execute_tool`, `chat`)과 `gen_ai.*` 속성, OTLP/HTTP | K7에서 |
 | evaluation.schema.json | 이 저장소 계약 | K8 평가 결과 형식 (표준 없음, 업계 권장: 결과 채점, code grader 우선, k회 시행) | K8에서 |
 
-Platform APIs(K2)와 Agent Tuning(K9)은 공통 표준이 없다. K2는 관리형 서비스들의 공통 리소스 모델(agent, version, session, invocation)을 따라 자체 설계하고, K9는 새 버전을 A2A Agent Card 버전으로 등록한다.
+Platform APIs(K2)와 Agent Tuning(K9)은 공통 표준이 없다. K2는 오류(RFC 9457)·trace(W3C)·멱등성 키 형식만 표준을 따르고, 관리형 서비스들의 공통 리소스 모델(agent, version, session, invocation)을 따라 자체 설계하고, K9는 새 버전을 A2A Agent Card 버전으로 등록한다.
 
 ## 시나리오의 OWASP 위험 번호
 
@@ -35,3 +35,4 @@ Platform APIs(K2)와 Agent Tuning(K9)은 공통 표준이 없다. K2는 관리�
 | ASI03 | Identity and Privilege Abuse | 서명 없음·변조, scope 없음, tenant 불일치, 분류 낮춤, 기밀 데이터의 외부 모델 금지, 요청 무결성(헤더와 본문의 trace·멱등성 키 다름) |
 | ASI04 | Agentic Supply Chain Vulnerabilities | Registry: 같은 버전 덮어쓰기, 필수 필드 없는 카드, A2A에 없는 필드, SemVer 아닌 버전 |
 | ASI08 | Cascading Failures | 시간 초과, upstream 오류·끊김, circuit breaker, 호출 한도 |
+| ASI10 | Rogue Agents | Platform APIs: Registry에 등록되지 않은 Agent 호출 |

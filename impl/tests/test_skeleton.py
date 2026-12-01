@@ -99,31 +99,41 @@ class SkeletonRunTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertFalse(passed)
 
-    # invoke 단계는 무엇이든 200으로 받아 주는 정문 API를 통과시키지 않는다(등록되지 않은 Agent는 404여야 한다).
-    def test_invoke_check_fails_on_platform_that_accepts_everything(self):
+    # invoke 단계는 고장 난 정문 API를 통과시키지 않는다. 고장 하나씩만 심은 가짜 정문 API를 띄워 확인 함수만 본다:
+    # 호출 실패, 다시 읽은 결과가 호출 응답과 다름, 등록되지 않은 Agent도 200으로 호출됨.
+    def test_invoke_check_catches_each_broken_platform(self):
         import threading
         from common import JsonHandler, serve
         import skeleton
-        result = {"invocationId": "inv-1", "status": "succeeded", "output": {"type": "message", "content": "ok"}}
+        result = {"invocationId": "inv-1", "agentVersion": "1.0.0", "status": "succeeded",
+                  "output": {"type": "message", "content": "ok"}}
+        broken = {"invoke fails": {"invoke": 500}, "different result": {"stored": {**result, "status": "failed"}},
+                  "unregistered allowed": {"unregistered": 200}}
+        for label, fault in broken.items():
 
-        class AcceptAll(JsonHandler):
-            # 호출이든 조회든 언제나 같은 성공 결과
-            def do_POST(self):
-                self.read_json()
-                self.send_json(200, result)
+            class FakePlatform(JsonHandler):
+                # invoice-summary 호출은 fault["invoke"](기본 200), 그 밖의 Agent는 fault["unregistered"](기본 404)
+                def do_POST(self):
+                    self.read_json()
+                    if "/invoice-summary/" in self.path:
+                        self.send_json(fault.get("invoke", 200), result)
+                    else:
+                        self.send_json(fault.get("unregistered", 404), {"code": "NOT_FOUND"})
 
-            def do_GET(self):
-                self.send_json(200, result)
+                # 결과 다시 읽기는 fault["stored"](기본 호출 응답과 같은 결과)
+                def do_GET(self):
+                    self.send_json(200, fault.get("stored", result))
 
-        server = serve(AcceptAll, 0)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        try:
-            stack = type("FakeStack", (), {"urls": {"platform-api": f"http://127.0.0.1:{server.server_address[1]}"}})
-            passed, _ = skeleton.check_invoke(stack, {"id": "invoke"})
-        finally:
-            server.shutdown()
-            server.server_close()
-        self.assertFalse(passed)
+            server = serve(FakePlatform, 0)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                stack = type("FakeStack", (), {"urls": {"platform-api": f"http://127.0.0.1:{server.server_address[1]}"}})
+                passed, _ = skeleton.check_invoke(stack, {"id": "invoke"})
+            finally:
+                server.shutdown()
+                server.server_close()
+            with self.subTest(label):
+                self.assertFalse(passed)
 
     # 확인 함수가 실패를 돌려준 단계는 빨강이다(스택은 띄우지 않고 가짜로 바꿔 빠르게 본다).
     def test_failing_check_turns_red(self):

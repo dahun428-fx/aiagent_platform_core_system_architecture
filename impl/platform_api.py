@@ -1,5 +1,12 @@
-"""참조 구현의 Agent Platform APIs + Runtime을 그대로 띄우되, 모델·도구 호출을 별도 Agent Gateway 서비스
-(모델 경로, 도구 경로)로 HTTP를 거쳐 보내도록 바꾼다.
+"""Agent Platform APIs: 앱이 Agent를 부르는 정문 API. Registry에 등록된 Agent만 호출한다.
+
+GET  /v1/agents/<id>                               등록된 Agent의 Agent Card(Registry 최신 버전), 없으면 404
+POST /v1/agents/<id>/invocations                   호출. 등록되지 않은 Agent면 404, Registry에 닿지 않으면 503
+GET  /v1/agents/<id>/invocations/<invocationId>    저장된 호출 결과(PostgreSQL 표 invocations)
+오류는 RFC 9457 Problem Details, trace는 W3C traceparent(없으면 새로 만들어 응답 헤더로 돌려줌).
+
+호출 실행(사용자 인증·정책·Runtime)은 아직 참조 구현의 Platform을 쓰고, 모델·도구 호출만 별도 Agent Gateway 서비스
+(모델 경로, 도구 경로)로 HTTP를 거쳐 보낸다. K3(Identity)·K4(Runtime)에서 바꾼다.
 
 모델 경로로 가는 요청에는 공유 비밀값(환경 변수 IMPL_INTERNAL_KEY)으로 만든 서명을 붙인다.
 Agent 호출마다 deadline을 정한다: 요청 본문의 execution.timeoutMs와 앱이 보낸 Request-Timeout-Ms 중 짧은 쪽.
@@ -11,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import threading
 import time
@@ -18,9 +26,17 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import KEY_ENV, SIGNATURE_HEADER, TIMEOUT_HEADER, call_json, load_ref, sign  # noqa: E402
+import psycopg  # noqa: E402
+from psycopg.types.json import Jsonb  # noqa: E402
+
+from common import (DATABASE_ENV, KEY_ENV, SIGNATURE_HEADER, TIMEOUT_HEADER, JsonHandler, call_json, load_ref,  # noqa: E402
+                    serve, sign)
 
 ref = load_ref()
+ID = r"[a-z][a-z0-9.-]{1,63}"  # Agent 이름(Registry와 같은 규칙)
+AGENT_PATH = re.compile(f"/v1/agents/({ID})")
+INVOKE_PATH = re.compile(f"/v1/agents/({ID})/invocations")
+RESULT_PATH = re.compile(f"/v1/agents/({ID})/invocations/(inv-[0-9a-f]{{32}})")
 # 모델 경로가 남은 시간에 맞춰 먼저 504를 돌려줄 수 있도록, 여기서는 그보다 조금 더 기다린다.
 ANSWER_MARGIN_S = 0.1
 # 모델 경로가 돌려준 upstream 실패 상태와 오류 코드(계약 0.2.0, ADR-038)
@@ -30,8 +46,7 @@ UPSTREAM_FAULTS = {429: "RATE_LIMITED", 502: "UPSTREAM_ERROR", 503: "UPSTREAM_UN
 current = threading.local()
 
 
-# 앱이 보낸 Request-Timeout-Ms 헤더 값을 ms 정수로 읽는다. 없거나 1 이상의 정수가 아니면 None.
-# shortcut: 잘못된 값은 422로 거부하지 않고 무시한다(본문의 timeoutMs는 그대로 적용된다). Platform APIs를 직접 구현할 때 422로 바꾼다.
+# 앱이 보낸 Request-Timeout-Ms 헤더 값을 ms 정수로 읽는다. 없거나 1 이상의 정수가 아니면 None(정문 API가 422로 거부한다).
 def header_ms(value):
     return int(value) if value and value.isascii() and value.isdigit() and int(value) >= 1 else None
 
@@ -136,53 +151,132 @@ class HttpToolRoute:
         return out
 
 
-# 참조 구현 서버를 만들고, 모델·도구 호출 부분만 HttpModelRoute·HttpToolRoute로 교체한다.
-# 내장 agent-demo 외에 templates/agents 의 템플릿 Agent(도구를 쓰는 my-tool-agent 포함)도 등록한다.
-def make_server(gateway_url, tools_url, key, port=0):
-    server = ref.make_server(port, agents_dir=ref.ROOT / "templates/agents")
-    platform = ref.platform_of(server)
+# 호출 결과 저장소: PostgreSQL 표 invocations에 호출마다 결과 한 줄. 앱은 invocationId로 결과를 다시 읽는다.
+class InvocationStore:
+    def __init__(self, url):
+        self.url = url
+        with self.connect() as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS invocations (invocation_id text PRIMARY KEY, agent_id text NOT NULL,"
+                         " result jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now())")
+
+    # 호출마다 새 연결을 연다(autocommit). shortcut: 연결 풀이 없다. effect ledger, Registry와 같다.
+    def connect(self):
+        return psycopg.connect(self.url, autocommit=True, connect_timeout=5)
+
+    # 결과를 저장한다. 같은 멱등성 키로 다시 와서 같은 결과를 돌려줄 때는 이미 있으므로 넣지 않는다.
+    def save(self, agent_id, result):
+        with self.connect() as conn:
+            conn.execute("INSERT INTO invocations (invocation_id, agent_id, result) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                         (result["invocationId"], agent_id, Jsonb(result)))
+
+    # 그 Agent의 호출 결과 하나. 다른 Agent의 호출이거나 없으면 None.
+    def get(self, agent_id, invocation_id):
+        with self.connect() as conn:
+            row = conn.execute("SELECT result FROM invocations WHERE invocation_id = %s AND agent_id = %s",
+                               (invocation_id, agent_id)).fetchone()
+        return row[0] if row else None
+
+
+# Registry에서 그 Agent의 최신 Agent Card를 읽는다. 등록되지 않았으면 404, Registry에 닿지 않으면 503(등록 여부를 모르므로 호출하지 않음).
+def registered_card(registry_url, agent_id, traceparent):
+    try:
+        status, _, card = call_json("GET", f"{registry_url}/v1/agents/{agent_id}", None,
+                                    {"traceparent": traceparent} if traceparent else None, timeout=2.0)
+    except (ConnectionError, TimeoutError):
+        raise ref.Fault(503, "UPSTREAM_UNAVAILABLE", "Agent Registry unreachable") from None
+    if status == 404:
+        raise ref.Fault(404, "NOT_FOUND", "Agent is not registered")
+    if status != 200:
+        raise ref.Fault(502, "UPSTREAM_ERROR", "Agent Registry failed")
+    return card
+
+
+# 정문 API 서버를 만든다. HTTP 처리(경로, 인증 확인, 헤더 검사, 오류 본문, trace)는 여기서 직접 하고,
+# 호출 실행은 참조 구현의 Platform.invoke에 맡긴다(모델·도구 호출만 HttpModelRoute·HttpToolRoute로 교체).
+# shortcut: 사용자 인증(고정 토큰)과 정책·Runtime은 아직 참조 구현이다. K3(Identity)·K4(Runtime)에서 바꾼다.
+# Agent 코드는 참조 구현 예제(agent-demo), templates/agents, impl/agents 폴더에서 읽지만, Registry에 등록된 Agent만 호출된다.
+def make_server(gateway_url, tools_url, registry_url, key, database_url, port=0):
+    platform = ref.Platform(agents_dir=ref.ROOT / "templates/agents")
+    for agent_dir in sorted((Path(__file__).resolve().parent / "agents").iterdir()):
+        platform.register(agent_dir)
     route = HttpModelRoute(gateway_url, key)
     # Runtime도 모델·도구 참조를 따로 들고 있으므로 두 곳을 모두 바꿔야 한다.
-    platform.model = route
-    platform.runtime.model = route
+    platform.model = platform.runtime.model = route
     platform.tools = platform.runtime.tools = HttpToolRoute(tools_url, key)
-    base = server.RequestHandlerClass
-    invoke = platform.invoke
+    store = InvocationStore(database_url)
 
-    # Agent 호출을 감싸서, 시작할 때 deadline을 정하고 끝나면 지운다. 헤더 값은 아래 do_POST가 넣어 둔다.
-    def invoke_with_deadline(agent_id, body, *args, **kwargs):
-        current.deadline = deadline_for(body, getattr(current, "timeout_header", None))
-        try:
-            return invoke(agent_id, body, *args, **kwargs)
-        finally:
-            current.deadline = None
-
-    platform.invoke = invoke_with_deadline
-
-    # 참조 구현 핸들러를 상속해서 GET /_audit 을 추가하고, POST에서 Request-Timeout-Ms 헤더를 꺼내 둔다.
-    class Handler(base):
-        def do_POST(self):
-            current.timeout_header = self.headers.get(TIMEOUT_HEADER)
-            current.retry_after = None
-            try:
-                super().do_POST()
-            finally:
-                current.timeout_header = current.retry_after = None
-
-        # 참조 구현의 send_json은 헤더를 더 받지 않으므로, 헤더를 닫기 직전에 Retry-After를 끼워 넣는다.
+    class Handler(JsonHandler):
+        # Gateway가 준 Retry-After를 앱 응답 헤더에 끼워 넣는다(post_signed가 current.retry_after에 담아 둔다).
         def end_headers(self):
             if getattr(current, "retry_after", None):
                 self.send_header("Retry-After", current.retry_after)
             super().end_headers()
 
-        def do_GET(self):
-            if self.path == "/_audit":
-                self.send_json(200, list(platform.audit))
-            else:
-                super().do_GET()
+        # 오류는 RFC 9457 Problem Details로, 요청의 traceparent에서 trace id를 담는다.
+        def fail(self, exc):
+            self.send_json(exc.status, exc.problem(self.headers.get("traceparent")), "application/problem+json")
 
-    server.RequestHandlerClass = Handler
-    return server
+        # 정문 API는 모두 인증이 필요하다. shortcut: 참조 구현과 같은 고정 토큰. K3에서 JWT 검증으로 바꾼다.
+        def authenticate(self):
+            if self.headers.get("Authorization") != "Bearer mock-user":
+                raise ref.Fault(401, "UNAUTHENTICATED", "A mock user token is required for this loopback demo")
+
+        # GET: 기동 확인, 감사 기록, Agent 조회(Registry의 Agent Card), 호출 결과 조회.
+        def do_GET(self):
+            current.retry_after = None
+            try:
+                if self.path == "/health/ready":
+                    self.send_json(200, {"status": "ok"})
+                    return
+                if self.path == "/_audit":
+                    self.send_json(200, list(platform.audit))
+                    return
+                self.authenticate()
+                if match := RESULT_PATH.fullmatch(self.path):
+                    result = store.get(*match.groups())
+                    if result is None:
+                        raise ref.Fault(404, "NOT_FOUND", "Invocation not found")
+                    self.send_json(200, result, headers={"traceparent": result["traceparent"]})
+                elif match := AGENT_PATH.fullmatch(self.path):
+                    self.send_json(200, registered_card(registry_url, match[1], self.headers.get("traceparent")))
+                else:
+                    raise ref.Fault(404, "NOT_FOUND", "Unknown path")
+            except ref.Fault as exc:
+                self.fail(exc)
+
+        # POST /v1/agents/<id>/invocations: 등록된 Agent인지 Registry에 확인한 뒤 호출하고, 결과를 저장해 돌려준다.
+        # deadline은 본문의 execution.timeoutMs와 Request-Timeout-Ms 헤더 중 짧은 쪽이다.
+        def do_POST(self):
+            current.retry_after = None
+            trace = self.headers.get("traceparent")
+            try:
+                self.authenticate()
+                match = INVOKE_PATH.fullmatch(self.path)
+                if not match:
+                    raise ref.Fault(404, "NOT_FOUND", "Unknown path")
+                timeout_header = self.headers.get(TIMEOUT_HEADER)
+                if timeout_header is not None and header_ms(timeout_header) is None:
+                    raise ref.Fault(422, "VALIDATION_ERROR", "Request-Timeout-Ms must be a positive integer")
+                body = self.read_json()
+                registered_card(registry_url, match[1], trace)
+                current.deadline = deadline_for(body, timeout_header)
+                try:
+                    result = platform.invoke(match[1], body, self.headers.get("Authorization"),
+                                             self.headers.get("Idempotency-Key"), trace)
+                finally:
+                    current.deadline = None
+                store.save(match[1], result)
+                self.send_json(200, result, headers={"traceparent": result["traceparent"]})
+            except ref.Fault as exc:
+                self.fail(exc)
+            except (ValueError, TypeError):
+                self.fail(ref.Fault(400, "VALIDATION_ERROR", "Malformed request"))
+            except Exception:  # 예상하지 못한 오류(DB 끊김 등). 내부 사정은 응답에 넣지 않는다.
+                self.fail(ref.Fault(500, "UPSTREAM_UNAVAILABLE", "Internal error"))
+            finally:
+                current.retry_after = None
+
+    return serve(Handler, port)
 
 
 # 단독 실행: 첫 줄에 포트 번호를 출력한다. stack.py가 이 줄을 읽어 주소를 안다.
@@ -190,11 +284,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--gateway", required=True)
     parser.add_argument("--tools", required=True)
+    parser.add_argument("--registry", required=True)
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
-    # 키가 없으면 모델 경로가 모든 요청을 거부하므로 아예 뜨지 않는다.
-    if not os.environ.get(KEY_ENV):
-        sys.exit(f"{KEY_ENV} is required")
-    server = make_server(args.gateway, args.tools, os.environ[KEY_ENV], args.port)
+    # 서명 키가 없으면 모델 경로가 모든 요청을 거부하고, DB가 없으면 결과를 저장할 수 없으므로 아예 뜨지 않는다.
+    for name in (KEY_ENV, DATABASE_ENV):
+        if not os.environ.get(name):
+            sys.exit(f"{name} is required")
+    server = make_server(args.gateway, args.tools, args.registry, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port)
     print(server.server_address[1], flush=True)
     server.serve_forever()

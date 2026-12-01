@@ -1,0 +1,56 @@
+{
+  "name": "my-tool-agent",
+  "description": "tool-search 도구로 찾은 내용을 모델로 요약한다(Gateway 도구 시나리오용 템플릿 Agent).",
+  "supportedInterfaces": [
+    {
+      "url": "http://127.0.0.1/a2a/my-tool-agent",
+      "protocolBinding": "JSONRPC",
+      "protocolVersion": "1.0"
+    }
+  ],
+  "provider": {
+    "organization": "Agent Platform 예제",
+    "url": "https://example.com"
+  },
+  "version": "0.1.0",
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false
+  },
+  "securitySchemes": {
+    "platformToken": {
+      "httpAuthSecurityScheme": {
+        "scheme": "Bearer",
+        "bearerFormat": "JWT"
+      }
+    }
+  },
+  "securityRequirements": [
+    {
+      "schemes": {
+        "platformToken": {
+          "list": [
+            "agents.invoke"
+          ]
+        }
+      }
+    }
+  ],
+  "defaultInputModes": [
+    "text/plain"
+  ],
+  "defaultOutputModes": [
+    "text/plain"
+  ],
+  "skills": [
+    {
+      "id": "search-summary",
+      "name": "검색 요약",
+      "description": "도구로 찾은 내용을 요약한다.",
+      "tags": [
+        "search",
+        "summary"
+      ]
+    }
+  ]
+}

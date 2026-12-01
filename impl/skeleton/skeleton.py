@@ -14,17 +14,19 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parent / "scenarios"))
 import run  # noqa: E402
-from common import call_json  # noqa: E402
+from common import call_json, load_ref  # noqa: E402
 from stack import Stack  # noqa: E402
 
 JOURNEY = HERE / "journey.json"
 LABELS = {"green": "초록", "red": "빨강", "missing": "아직 없음"}
+INVOICE = "청구서 INV-2026-001 / 거래처 한빛상사 / 합계 1,250,000원 / 지급 기한 2026-12-31"  # 관통 시나리오의 입력
 
 
 # 관통 시나리오의 단계 목록을 읽는다.
@@ -49,6 +51,28 @@ def check_register(stack, step):
     return True, f"{card['name']} {card['version']} 등록, 조회한 Agent Card 일치, 같은 버전 다시 등록은 409"
 
 
+# invoke 단계: 정문 API로 invoice-summary(등록 단계에서 등록됨)를 호출해 성공하고, invocationId로 같은 결과를 다시 읽고,
+# 코드는 있지만 Registry에 등록되지 않은 Agent(my-message-agent)는 404로 호출되지 않는지 본다.
+def check_invoke(stack, step):
+    api = stack.urls["platform-api"] + "/v1/agents/"
+    auth = {"Authorization": "Bearer mock-user"}
+    body = {**load_ref().load("invocation"), "input": {"type": "message", "content": INVOICE}}
+
+    def invoke(agent_id):
+        return call_json("POST", api + agent_id + "/invocations", body, {**auth, "Idempotency-Key": "skeleton-" + uuid.uuid4().hex})
+
+    status, _, result = invoke("invoice-summary")
+    if status != 200 or result.get("status") != "succeeded":
+        return False, f"invoice-summary 호출 실패: {status}"
+    stored = call_json("GET", api + "invoice-summary/invocations/" + result["invocationId"], None, auth)
+    if (stored[0], stored[2]) != (200, result):
+        return False, "invocationId로 읽은 결과가 호출 응답과 다르다"
+    unregistered = invoke("my-message-agent")[0]
+    if unregistered != 404:
+        return False, f"등록되지 않은 Agent를 호출했는데 404가 아니다: {unregistered}"
+    return True, f"invoice-summary {result['agentVersion']} 호출 성공, 결과 다시 읽기 일치, 등록되지 않은 Agent는 404"
+
+
 # gateway 단계: 이 단계에 적힌 기존 시나리오(정상 호출, 도구 쓰는 Agent, 승인된 쓰기)가 모두 통과해야 한다.
 # (통과 여부, 한 줄 설명)을 돌려준다.
 def check_gateway(stack, step):
@@ -62,7 +86,7 @@ def check_gateway(stack, step):
 
 
 # 단계 id → 확인 함수. 여기에 없는 단계는 아직 만들지 않은 것이다.
-CHECKS = {"register": check_register, "gateway": check_gateway}
+CHECKS = {"register": check_register, "invoke": check_invoke, "gateway": check_gateway}
 
 
 # 스택을 새로 띄워 단계마다 확인하고, 끝나면 스택을 끈다. 단계마다 {id, title, layer, section, standard, state, detail}.

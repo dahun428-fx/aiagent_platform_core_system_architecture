@@ -60,6 +60,14 @@ class PlatformApiTests(unittest.TestCase):
                 status, _, problem = call_json("GET", self.api + path)
                 self.assertEqual((status, problem["code"]), (401, "UNAUTHENTICATED"))
 
+    # 호출도 인증부터 본다. 토큰이 없으면 등록 여부와 상관없이 401이라, 어떤 Agent가 등록됐는지 드러나지 않는다.
+    def test_invoke_checks_authentication_before_registry(self):
+        for agent_id in ("agent-demo", "my-message-agent"):
+            with self.subTest(agent_id):
+                status, _, problem = call_json("POST", f"{self.api}/v1/agents/{agent_id}/invocations",
+                                               load_ref().load("invocation"), {"Idempotency-Key": "test-" + uuid.uuid4().hex})
+                self.assertEqual((status, problem["code"]), (401, "UNAUTHENTICATED"))
+
     # Request-Timeout-Ms가 1 이상의 정수가 아니면 422로 거부한다(계약 0.2.0, 모델 경로와 같은 규칙).
     def test_invalid_timeout_header_is_rejected(self):
         for value in ("0", "-5", "1.5", "soon"):

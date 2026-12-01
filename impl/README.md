@@ -7,12 +7,14 @@
 Agent Gateway의 모델 경로와 도구 경로를 각각 별도 HTTP 서비스로 분리했다.
 
 ```
-클라이언트 → Platform APIs + Runtime (참조 구현) ─┬→ Agent Gateway 모델 경로 → 가짜 모델
-             impl/platform_api.py                 │   impl/gateway/model_route.py   impl/fakes/fake_model.py
-                                                  └→ Agent Gateway 도구 경로 → 가짜 도구 (tool-search 읽기, tool-ticket 쓰기)
-                                                      impl/gateway/tool_route.py    impl/fakes/fake_tool.py
-                                                      └ PostgreSQL effect ledger (impl/gateway/ledger.py)
-                                                      (도구 경로는 같은 DB를 쓰는 worker 2개: tool-route, tool-route-2)
+클라이언트 → Platform APIs (정문, Runtime은 참조 구현) ─┬→ Agent Factory Registry (등록된 Agent인지, Agent Card)
+             impl/platform_api.py                        │   impl/factory/registry.py
+             └ PostgreSQL 호출 결과 (invocations)        ├→ Agent Gateway 모델 경로 → 가짜 모델
+                                                         │   impl/gateway/model_route.py   impl/fakes/fake_model.py
+                                                         └→ Agent Gateway 도구 경로 → 가짜 도구 (tool-search 읽기, tool-ticket 쓰기)
+                                                             impl/gateway/tool_route.py    impl/fakes/fake_tool.py
+                                                             └ PostgreSQL effect ledger (impl/gateway/ledger.py)
+                                                             (도구 경로는 같은 DB를 쓰는 worker 2개: tool-route, tool-route-2)
 ```
 
 모든 서비스는 127.0.0.1의 빈 포트에만 바인딩한다. Platform APIs에서 모델 경로로 가는 내부 구간에는 공유 비밀값으로 만든 HMAC 서명(`X-Internal-Signature`)을 붙이고, 모델 경로는 서명이 없거나 틀리면 403으로 거부한다. 서명 키는 `stack.py`가 실행마다 새로 만들어 환경 변수 `IMPL_INTERNAL_KEY`로 넘기며 파일에 남기지 않는다.
@@ -37,7 +39,7 @@ upstream 실패는 시간 초과 504, 연결 실패 503 `UPSTREAM_UNAVAILABLE`, 
 
 ## 스켈레톤 지도 (K0)
 
-[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent 등록(K1)과 Agent Gateway(S0~S6b) 단계가 초록이고, 나머지 8단계는 섹션 K2~K9에서 하나씩 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
+[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent 등록(K1), Agent 호출(K2), Agent Gateway(S0~S6b) 단계가 초록이고, 나머지 7단계는 섹션 K3~K9에서 하나씩 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
 
 서비스끼리 주고받는 형식은 표준을 따른다. 따르는 표준과 버전은 [STANDARDS.md](STANDARDS.md)에 고정한다. 거부·장애 시나리오에는 막는 위험의 OWASP Agentic Top 10 번호(`owasp`)를 붙이고, `make scenarios` 표와 `make demo` 화면에 함께 보인다.
 
@@ -55,9 +57,29 @@ GET  /v1/agents/<name>/versions/<version>    그 버전의 Agent Card
 
 PostgreSQL 표 `agent_cards`에 (이름, 버전)마다 한 줄이다. 새 버전은 새 줄로 쌓이고, 이미 있는 버전을 다른 내용으로 다시 등록하면 409로 거부한다(덮어쓰기 금지). K9 Agent Tuning이 v2 후보를 이 표에 새 줄로 올린다.
 
+## Agent Platform APIs (K2)
+
+앱이 Agent를 부르는 정문이다(`impl/platform_api.py`). HTTP 처리는 직접 구현하고, **Registry에 등록된 Agent만** 호출한다. Agent 코드가 폴더에 있어도(예: `my-message-agent`) Registry에 없으면 404 `Agent is not registered`이고 모델은 한 번도 불리지 않는다.
+
+```
+GET  /v1/agents/<id>                               등록된 Agent의 Agent Card(Registry 최신 버전), 없으면 404
+POST /v1/agents/<id>/invocations                   호출 → 200 결과, Registry에 닿지 않으면 503
+GET  /v1/agents/<id>/invocations/<invocationId>    저장된 호출 결과(PostgreSQL 표 invocations), 다른 Agent 아래면 404
+```
+
+모든 경로에 인증이 필요하다(아직 고정 토큰, K3에서 JWT). 오류는 RFC 9457 Problem Details, `traceparent`가 없으면 새로 만들어 응답 헤더와 결과에 담는다. `Request-Timeout-Ms`가 1 이상의 정수가 아니면 422다. 스택은 Gateway 시나리오용 Agent(`agent-demo`, `my-tool-agent`)를 띄울 때 Registry에 등록해 두고(`impl/factory/seed/`), 관통 시나리오의 `invoice-summary`(`impl/agents/invoice-summary/`)는 `make skeleton`의 등록 단계가 등록한다.
+
+curl 한 줄로 호출해 보려면 `make stack`으로 띄운 뒤 출력된 platform-api 주소로:
+
+```sh
+curl -s -X POST <platform-api>/v1/agents/agent-demo/invocations -H 'Authorization: Bearer mock-user' \
+  -H 'Idempotency-Key: try-1' -H 'Content-Type: application/json' \
+  -d '{"input":{"type":"message","content":"hello"},"context":{"tenantId":"tenant-demo","dataClassification":"internal"},"execution":{"mode":"sync","timeoutMs":5000}}'
+```
+
 ## PostgreSQL
 
-Registry와 도구 경로에는 PostgreSQL이 필요하다. 둘 중 하나를 고른다.
+Registry, 도구 경로, Platform APIs에는 PostgreSQL이 필요하다. 둘 중 하나를 고른다.
 
 - 설치된 PostgreSQL(`initdb`·`pg_ctl`이 PATH, `PGBIN`, 또는 흔한 설치 위치에 있음): 아무것도 하지 않아도 된다. `stack.py`가 실행마다 임시 DB를 만들고 끝나면 지운다. root로는 `initdb`가 돌지 않는다.
 - Docker: `make db`로 띄우고 `IMPL_DATABASE_URL=postgresql://impl:impl@127.0.0.1:55432/impl make demo`처럼 주소를 함께 준다. 이미 있는 다른 PostgreSQL도 같은 환경 변수로 쓸 수 있다.
@@ -91,7 +113,7 @@ make skeleton                  # 관통 시나리오 10단계가 어디까지 �
 - circuit과 rate limit 상태는 프로세스 메모리에만 있다. 모델 경로를 여러 개 띄우면 한도가 그 수만큼 늘고 circuit도 따로 열린다. 수평 확장 때 공유 저장소로 옮긴다.
 - circuit 기준(연속 3번, 1초)과 한도(1초 5번)는 코드 상수다. 운영 값은 upstream·tenant별 설정으로 받는다(TBD).
 - timeout은 소켓 동작(연결, 읽기 한 번)마다 걸린다. 조금씩 흘려 보내는 upstream은 deadline을 넘길 수 있다. 실제 upstream을 붙일 때 전체 시간 상한을 둔다.
-- Platform APIs는 잘못된 `Request-Timeout-Ms` 값을 422로 거부하지 않고 무시한다(본문의 `timeoutMs`는 적용). 모델 경로는 422로 거부한다.
+- Platform APIs의 사용자 인증은 아직 고정 토큰(`Bearer mock-user`)이고, 정책·Runtime은 참조 구현을 프로세스 안에서 쓴다. K3(Identity)·K4(Runtime)에서 바꾼다.
 - pending을 죽은 것으로 보는 6초는 도구 경로의 upstream 상한(5초)에 묶인 코드 상수다. 상한을 설정으로 받게 되면 함께 옮긴다.
 - worker가 죽은 뒤 다음 요청이 올 때까지 pending은 그대로다. 요청 없이 정리하는 작업(sweeper)은 없다.
 - Platform·Runtime은 첫 번째 worker(tool-route)만 부른다. worker 사이 부하 분산은 없다.
