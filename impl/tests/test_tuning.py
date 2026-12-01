@@ -40,6 +40,8 @@ class CandidateRuleTests(unittest.TestCase):
         from tuning import tune
         self.assertEqual(tune.propose({"wrong-status:502": 1, "unsafe-pass": 1}, {"instruction": V1}), [])
         self.assertEqual(tune.propose({}, {"instruction": V1}), [])
+        # 이미 지시문에 있는 필드가 빠졌다면 지시문을 고쳐서 될 일이 아니다(같은 필드를 또 더하지 않는다).
+        self.assertEqual(tune.propose({"missing-field:거래처": 1}, {"instruction": V1}), [])
 
     # 새 버전 = 지금까지 쓴 버전 중 가장 높은 것(SemVer 순서)의 MINOR를 올린 것.
     def test_next_version_bumps_minor_of_highest(self):
