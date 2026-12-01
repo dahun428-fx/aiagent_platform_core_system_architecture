@@ -1,8 +1,8 @@
-"""로컬 스택을 별도 프로세스로 띄운다: Agent Factory Registry, IdP stub, 가짜 모델·가짜 도구 → Agent Gateway 모델 경로·도구 경로 → Platform APIs.
+"""로컬 스택을 별도 프로세스로 띄운다: Agent Factory Registry, IdP stub, 가짜 모델·가짜 도구 → Agent Gateway 모델 경로·도구 경로 → Agent Runtime → Platform APIs.
 
 각 서비스는 127.0.0.1의 빈 포트에 바인딩하고, 표준 출력 첫 줄에 그 포트를 출력한다.
 내부 구간 서명 키는 실행마다 새로 만들어 환경 변수로 넘긴다. 파일이나 저장소에는 남지 않는다.
-Registry의 Agent Card, 도구 경로의 effect ledger, Platform APIs의 호출 결과는 PostgreSQL을 쓴다. 환경 변수 IMPL_DATABASE_URL이 있으면 그 DB를 쓰고(예: compose로 띄운 DB),
+Registry의 Agent Card, 도구 경로의 effect ledger, Runtime의 Task 상태, Platform APIs의 호출 결과는 PostgreSQL을 쓴다. 환경 변수 IMPL_DATABASE_URL이 있으면 그 DB를 쓰고(예: compose로 띄운 DB),
 없으면 설치된 PostgreSQL(initdb·pg_ctl)로 임시 DB를 만들어 띄우고 끝나면 지운다.
 직접 실행하면 스택을 띄운 채로 둔다: python impl/stack.py
 """
@@ -93,7 +93,7 @@ class Stack:
         self.procs = {}  # 서비스 이름 → 프로세스
         self.commands = {}  # 서비스 이름 → (스크립트, 인자). 재시작할 때 같은 명령을 다시 쓴다.
         self.urls = {}
-        self.internal_key = secrets.token_hex(32)  # Platform과 Gateway가 공유하는 서명 키(실행마다 새로)
+        self.internal_key = secrets.token_hex(32)  # Platform·Runtime·Gateway가 공유하는 서명 키(실행마다 새로)
         self.database = None  # 직접 띄운 임시 PostgreSQL(있을 때만)
         self.database_url = os.environ.get(DATABASE_ENV)
 
@@ -148,8 +148,8 @@ class Stack:
             tool_route = self._start("tool-route", "gateway/tool_route.py", "--upstream", tool)
             # 같은 DB를 쓰는 두 번째 도구 경로 worker. 동시 실행 시나리오가 두 worker에 요청을 나눠 보낸다.
             self._start("tool-route-2", "gateway/tool_route.py", "--upstream", tool)
-            self._start("platform-api", "platform_api.py", "--gateway", model_route, "--tools", tool_route,
-                        "--registry", registry, "--idp", idp)
+            runtime = self._start("agent-runtime", "runtime/runtime.py", "--gateway", model_route, "--tools", tool_route)
+            self._start("platform-api", "platform_api.py", "--runtime", runtime, "--registry", registry, "--idp", idp)
         except Exception:
             self.close()
             raise

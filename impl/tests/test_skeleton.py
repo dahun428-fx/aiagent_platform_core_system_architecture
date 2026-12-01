@@ -15,7 +15,7 @@ import run  # noqa: E402
 # 관통 시나리오의 단계 순서. 섹션 K1~K9가 하나씩 채운다(Gateway 단계는 S0~S6b로 이미 있다).
 STEPS = ["register", "token", "invoke", "run", "gateway", "tool", "guard", "trace", "evaluate", "tune"]
 # 지금까지 만든 단계. 섹션이 끝날 때마다 하나씩 늘어난다.
-BUILT = {"register", "token", "invoke", "gateway"}
+BUILT = {"register", "token", "invoke", "run", "gateway"}
 # OWASP Top 10 for Agentic Applications 2026의 위험 번호
 OWASP_IDS = {f"ASI{n:02d}" for n in range(1, 11)}
 
@@ -141,6 +141,69 @@ class SkeletonRunTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertFalse(passed)
 
+    # run 단계는 고장 난 Runtime을 통과시키지 않는다. 가짜 정문 API와 가짜 Runtime에 고장을 하나씩 심어 확인 함수만 본다:
+    # Task가 기록되지 않음, 끝나지 않음, WORKING을 건너뜀, artifact가 결과와 다름, A2A 1.0 Task 모양이 아님,
+    # Agent를 정문 API 프로세스에서 실행함(정문 API의 감사 기록에 runtime이 남음).
+    def test_run_check_catches_each_broken_runtime(self):
+        import threading
+        from common import JsonHandler, serve
+        import skeleton
+        output = {"type": "message", "content": "ok"}
+        result = {"invocationId": "inv-1", "agentVersion": "1.0.0", "status": "succeeded", "output": output}
+        history = ["TASK_STATE_SUBMITTED", "TASK_STATE_WORKING", "TASK_STATE_COMPLETED"]
+        task = {"id": "inv-1", "contextId": "inv-1", "status": {"state": "TASK_STATE_COMPLETED"},
+                "artifacts": [{"artifactId": "output", "parts": [{"data": output}]}],
+                "metadata": {"agentId": "invoice-summary", "stateHistory": history}}
+        broken = {"not recorded": {"task_status": 404}, "not completed": {"task": {**task, "status": {"state": "TASK_STATE_WORKING"}}},
+                  "skipped working": {"task": {**task, "metadata": {**task["metadata"], "stateHistory": [history[0], history[2]]}}},
+                  "artifact differs": {"task": {**task, "artifacts": [{"artifactId": "output", "parts": [{"data": {"x": 1}}]}]}},
+                  "not a2a": {"task": {**task, "owner": "team-a"}}, "ran in front door": {"front_door_runtime": True}}
+        from identity import idp  # 확인 함수가 사용자 토큰을 받아 쓰므로 실제 IdP stub을 띄운다
+        issuer = idp.make_server(0)
+        threading.Thread(target=issuer.serve_forever, daemon=True).start()
+        self.addCleanup(issuer.server_close)
+        self.addCleanup(issuer.shutdown)
+        for label, fault in broken.items():
+            traces = []
+
+            class FakePlatform(JsonHandler):
+                # 호출은 언제나 성공한다. 받은 traceparent를 기억해 감사 기록에 쓴다.
+                def do_POST(self):
+                    self.read_json()
+                    traces.append(self.headers.get("traceparent"))
+                    self.send_json(200, result)
+
+                # 감사 기록: fault["front_door_runtime"]이면 Agent를 여기서 실행한 것처럼 runtime 기록을 남긴다.
+                def do_GET(self):
+                    records = [{"component": "agent-gateway", "traceparent": t} for t in traces]
+                    if fault.get("front_door_runtime"):
+                        records += [{"component": "runtime", "traceparent": t} for t in traces]
+                    self.send_json(200, records)
+
+            class FakeRuntime(JsonHandler):
+                # Task 읽기는 fault["task_status"](기본 200)와 fault["task"](기본 올바른 Task), 감사 기록은 runtime 기록
+                def do_GET(self):
+                    if self.path == "/_audit":
+                        self.send_json(200, [{"component": "runtime", "traceparent": t} for t in traces])
+                    else:
+                        self.send_json(fault.get("task_status", 200), fault.get("task", task))
+
+            servers = [serve(FakePlatform, 0), serve(FakeRuntime, 0)]
+            for server in servers:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                urls = {"platform-api": f"http://127.0.0.1:{servers[0].server_address[1]}",
+                        "agent-runtime": f"http://127.0.0.1:{servers[1].server_address[1]}",
+                        "idp": f"http://127.0.0.1:{issuer.server_address[1]}"}
+                stack = type("FakeStack", (), {"urls": urls, "internal_key": "k"})
+                passed, _ = skeleton.check_run(stack, {"id": "run"})
+            finally:
+                for server in servers:
+                    server.shutdown()
+                    server.server_close()
+            with self.subTest(label):
+                self.assertFalse(passed)
+
     # token 단계는 사용자 scope보다 넓은 위임을 내주는 IdP를 통과시키지 않는다.
     # 실제 IdP stub을 띄우고, 교환 요청의 scope를 몰래 좁혀 언제나 성공하게 바꾼 클라이언트로 확인 함수만 본다.
     def test_token_check_fails_when_wider_scope_is_granted(self):
@@ -192,6 +255,7 @@ class SkeletonRunTests(unittest.TestCase):
                 mock.patch.dict(skeleton.CHECKS, {"register": lambda stack, step: (True, "정상"),
                                                   "token": lambda stack, step: (True, "정상"),
                                                   "invoke": lambda stack, step: (True, "정상"),
+                                                  "run": lambda stack, step: (True, "정상"),
                                                   "gateway": lambda stack, step: (False, "고장")}):
             results = skeleton.run_journey()
         gateway = next(r for r in results if r["id"] == "gateway")
