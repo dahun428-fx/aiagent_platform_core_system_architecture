@@ -1,0 +1,25 @@
+{
+  "name": "invoice-summary",
+  "description": "청구서 문서를 읽어 거래처, 금액, 지급 기한을 요약한다.",
+  "supportedInterfaces": [
+    {"url": "http://127.0.0.1/a2a/invoice-summary", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"}
+  ],
+  "provider": {"organization": "Agent Platform 예제", "url": "https://example.com"},
+  "version": "1.0.0",
+  "capabilities": {"streaming": false, "pushNotifications": false},
+  "securitySchemes": {
+    "platformToken": {"httpAuthSecurityScheme": {"scheme": "Bearer", "bearerFormat": "JWT"}}
+  },
+  "securityRequirements": [{"schemes": {"platformToken": {"list": ["agents.invoke"]}}}],
+  "defaultInputModes": ["text/plain"],
+  "defaultOutputModes": ["text/plain"],
+  "skills": [
+    {
+      "id": "summarize-invoice",
+      "name": "청구서 요약",
+      "description": "청구서 한 장을 받아 거래처, 합계 금액, 지급 기한을 세 줄로 요약한다.",
+      "tags": ["invoice", "summary"],
+      "examples": ["이 청구서를 요약해 줘"]
+    }
+  ]
+}

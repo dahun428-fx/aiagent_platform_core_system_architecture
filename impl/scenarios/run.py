@@ -21,6 +21,7 @@ from common import SIGNATURE_HEADER, call_json, load_ref, sign  # noqa: E402
 from stack import Stack  # noqa: E402
 
 SCENARIOS = HERE / "scenarios.json"
+CARD = HERE.parent / "factory" / "invoice-summary.card.json"  # 관통 시나리오의 Agent Card(A2A 1.0)
 
 
 # 시나리오 정의 목록을 읽는다.
@@ -96,7 +97,26 @@ def call_tool_route(stack, req, trace, nonce):
     return call_json("POST", stack.urls[req.get("worker", "tool-route")] + "/v1/tool-invocations", body, headers)
 
 
-SENDERS = {"model-route": call_model_route, "tool-route": call_tool_route}
+# Agent Factory Registry에 직접 보낸다. action이 register(기본)면 Agent Card를 등록하고, get이면 조회한다.
+# 등록할 카드 = 예제 카드(impl/factory/invoice-summary.card.json)에 card의 값을 덮어쓴 것. 값이 null이면 그 필드를 뺀다.
+# Agent 이름 뒤에는 이번 실행의 nonce를 붙인다. 시나리오를 다시 실행해도(DB가 남아 있어도) 새 Agent가 된다.
+# get은 version이 있으면 그 버전, 없으면 최신 버전을 조회한다.
+def call_registry(stack, req, trace, nonce):
+    card = json.loads(CARD.read_text(encoding="utf-8"))
+    for field, value in req.get("card", {}).items():
+        if value is None:
+            card.pop(field, None)
+        else:
+            card[field] = value
+    name = card["name"] = card["name"] + "-" + nonce
+    headers = {"traceparent": trace}
+    if req.get("action", "register") == "register":
+        return call_json("POST", stack.urls["agent-registry"] + "/v1/agents", card, headers)
+    path = "/v1/agents/" + name + ("/versions/" + req["version"] if "version" in req else "")
+    return call_json("GET", stack.urls["agent-registry"] + path, None, headers)
+
+
+SENDERS = {"model-route": call_model_route, "tool-route": call_tool_route, "registry": call_registry}
 
 
 # 서비스의 감사 기록 중 이번 trace id로 남은 것만 돌려준다. 다른 요청의 기록과 섞이지 않게 한다.
@@ -130,7 +150,7 @@ def run_scenario(stack, scenario):
     req = scenario["request"]
     # 모델 경로의 circuit breaker·rate limit을 처음 상태로 되돌려, 앞 시나리오의 실패가 이 시나리오에 번지지 않게 한다.
     call_json("POST", stack.urls["model-route"] + "/_reset", {})
-    # target 이 model-route·tool-route 면 그 경로에 직접, 아니면 Platform APIs로 보낸다.
+    # target 이 model-route·tool-route·registry 면 그 서비스에 직접, 아니면 Platform APIs로 보낸다.
     send = SENDERS.get(req.get("target"), call_platform)
     nonce = uuid.uuid4().hex[:8]
     steps = scenario_steps(scenario)
@@ -238,7 +258,7 @@ def check_response(stack, expect, status, resp_headers, body, trace_id, elapsed_
             checks.append((f"{service} audit {field}", [value], sorted({r[field] for r in records if field in r})))
     # trace id가 끝까지 이어졌는지: 성공이면 응답 헤더, 실패면 Problem 본문의 traceId로 확인한다.
     echoed = lowered.get("traceparent")
-    if status in (200, 202):  # 202(처리 중)는 본문이 없으므로 헤더로 본다
+    if 200 <= status < 300:  # 성공(201 등록, 202 처리 중 포함)은 헤더로 본다. 202는 본문이 없다
         checks.append(("trace id echoed", trace_id, echoed.split("-")[1] if echoed else None))
     else:
         checks.append(("problem traceId", trace_id, body.get("traceId") if isinstance(body, dict) else None))
