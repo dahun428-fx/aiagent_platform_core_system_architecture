@@ -445,6 +445,8 @@ class SkeletonRunTests(unittest.TestCase):
         broken = {"nothing registered": ({**good, "registered": None, "gate": {"passed": False, "reason": "x"}}, "1.1.0", better, "1.1.0"),
                   "registry not updated": (good, "1.0.0", better, "1.1.0"),
                   "not better than v1": (good, "1.1.0", [{"agentVersion": "1.1.0", "score": 0.4, "passed": False}], "1.1.0"),
+                  # 기준은 넘었다고 저장됐지만 점수가 v1과 같다: 나아진 것이 아니다
+                  "passed but same score as v1": (good, "1.1.0", [{"agentVersion": "1.1.0", "score": 0.4, "passed": True}], "1.1.0"),
                   "calls still run v1": (good, "1.1.0", better, "1.0.0")}
         for label, (outcome, latest, saved, ran) in broken.items():
 

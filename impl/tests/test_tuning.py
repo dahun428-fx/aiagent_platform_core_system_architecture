@@ -63,7 +63,9 @@ class CandidateRuleTests(unittest.TestCase):
                 passed, reason = tune.gate(baseline, candidate, dataset)
                 self.assertEqual(passed, expected, reason)
                 self.assertTrue(reason)
-
+        # v1이 이미 기준을 넘었다면, 같은 점수의 후보는 기준을 넘어도 v1보다 낫지 않아 탈락한다.
+        passed, reason = tune.gate(report(0.8, 0.8, everything), report(0.8, 0.8, everything), dataset)
+        self.assertFalse(passed, reason)
 
     # make tune 이 v1 평가 → 후보 → 재평가 → 등록 게이트를 실행한다.
     def test_make_tune_target(self):
