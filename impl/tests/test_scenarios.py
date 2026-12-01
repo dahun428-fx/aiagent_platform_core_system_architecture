@@ -61,7 +61,7 @@ class ScenarioTests(unittest.TestCase):
 
     # 모델 경로 서비스에 연결이 안 되면 Platform은 503으로 알린다.
     def test_platform_reports_unreachable_gateway_as_503(self):
-        import platform_api
+        from runtime import runtime as platform_api  # 모델·도구 경로를 부르는 쪽은 K4부터 Runtime이다
         route = platform_api.HttpModelRoute("http://127.0.0.1:9", "test-key")
         ref = load_ref()
         with self.assertRaises(ref.Fault) as caught:
@@ -71,7 +71,7 @@ class ScenarioTests(unittest.TestCase):
     # 모델 경로가 422를 주거나 계약에 안 맞는 200을 줘도, 앱에는 4xx가 아닌 502로 알린다.
     def test_platform_reports_bad_gateway_answers_as_502(self):
         import threading
-        import platform_api
+        from runtime import runtime as platform_api  # 모델·도구 경로를 부르는 쪽은 K4부터 Runtime이다
         from common import JsonHandler, serve
         ref = load_ref()
         answers = [(422, {"code": "VALIDATION_ERROR", "detail": "x"}), (200, {"content": "no provider field"})]
@@ -108,7 +108,7 @@ class ScenarioTests(unittest.TestCase):
     def test_platform_times_out_silent_gateway(self):
         import socket
         import time
-        import platform_api
+        from runtime import runtime as platform_api  # 모델·도구 경로를 부르는 쪽은 K4부터 Runtime이다
         ref = load_ref()
         silent = socket.create_server(("127.0.0.1", 0))
         self.addCleanup(silent.close)
@@ -205,7 +205,7 @@ class ScenarioTests(unittest.TestCase):
     # 도구 경로가 409(같은 키 다른 인자)를 주면 Platform은 409 CONFLICT로, 202(처리 중)를 주면 503과 Retry-After 1로 전한다.
     def test_platform_passes_tool_conflict_and_in_progress(self):
         import threading
-        import platform_api
+        from runtime import runtime as platform_api  # 모델·도구 경로를 부르는 쪽은 K4부터 Runtime이다
         from common import JsonHandler, serve
         ref = load_ref()
         answers = [(409, {"code": "CONFLICT", "detail": "x"}), (202, None)]

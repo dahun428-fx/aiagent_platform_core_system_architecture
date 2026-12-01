@@ -7,21 +7,25 @@
 Agent Gateway의 모델 경로와 도구 경로를 각각 별도 HTTP 서비스로 분리했다.
 
 ```
-클라이언트 → Platform APIs (정문, Runtime은 참조 구현) ─┬→ Agent Factory Registry (등록된 Agent인지, Agent Card)
-             impl/platform_api.py                        │   impl/factory/registry.py
-             └ PostgreSQL 호출 결과 (invocations)        ├→ Agent Gateway 모델 경로 → 가짜 모델
-                                                         │   impl/gateway/model_route.py   impl/fakes/fake_model.py
-                                                         └→ Agent Gateway 도구 경로 → 가짜 도구 (tool-search 읽기, tool-ticket 쓰기)
-                                                             impl/gateway/tool_route.py    impl/fakes/fake_tool.py
-                                                             └ PostgreSQL effect ledger (impl/gateway/ledger.py)
-                                                             (도구 경로는 같은 DB를 쓰는 worker 2개: tool-route, tool-route-2)
+클라이언트 → Platform APIs (정문) ─┬→ Agent Factory Registry (등록된 Agent인지, Agent Card)
+             impl/platform_api.py   │   impl/factory/registry.py
+             └ PostgreSQL 호출 결과 ├→ IdP stub (토큰 검증용 JWKS)   impl/identity/idp.py
+               (invocations)        └→ Agent Runtime (Agent 코드 실행, Task 상태)
+                                        impl/runtime/runtime.py
+                                        └ PostgreSQL Task (tasks)
+                                        ├→ Agent Gateway 모델 경로 → 가짜 모델
+                                        │   impl/gateway/model_route.py   impl/fakes/fake_model.py
+                                        └→ Agent Gateway 도구 경로 → 가짜 도구 (tool-search 읽기, tool-ticket 쓰기)
+                                            impl/gateway/tool_route.py    impl/fakes/fake_tool.py
+                                            └ PostgreSQL effect ledger (impl/gateway/ledger.py)
+                                            (도구 경로는 같은 DB를 쓰는 worker 2개: tool-route, tool-route-2)
 ```
 
-모든 서비스는 127.0.0.1의 빈 포트에만 바인딩한다. Platform APIs에서 모델 경로로 가는 내부 구간에는 공유 비밀값으로 만든 HMAC 서명(`X-Internal-Signature`)을 붙이고, 모델 경로는 서명이 없거나 틀리면 403으로 거부한다. 서명 키는 `stack.py`가 실행마다 새로 만들어 환경 변수 `IMPL_INTERNAL_KEY`로 넘기며 파일에 남기지 않는다.
+모든 서비스는 127.0.0.1의 빈 포트에만 바인딩한다. Platform APIs에서 Runtime으로, Runtime에서 모델·도구 경로로 가는 내부 구간에는 공유 비밀값으로 만든 HMAC 서명(`X-Internal-Signature`)을 붙이고, 받는 쪽은 서명이 없거나 틀리면 403으로 거부한다. 서명 키는 `stack.py`가 실행마다 새로 만들어 환경 변수 `IMPL_INTERNAL_KEY`로 넘기며 파일에 남기지 않는다.
 
 모델 경로는 서명이 맞아도 호출마다 identity·policy를 다시 검사한다(scope, tenant, 정책 만료, 데이터 분류에 따른 provider 제한).
 
-Agent 호출마다 deadline이 있다. Platform APIs는 본문의 `execution.timeoutMs`와 앱이 보낸 `Request-Timeout-Ms` 헤더 중 짧은 쪽으로 deadline을 정하고, 모델 경로에 남은 시간을 `Request-Timeout-Ms`로 넘긴다. 모델 경로는 그 시간과 자체 상한(5초) 중 짧은 쪽만 upstream을 기다리고, 넘으면 upstream 연결을 끊고 504 `UPSTREAM_TIMEOUT`을 돌려준다([ADR-038](../adr/ADR-038.md)).
+Agent 호출마다 deadline이 있다. Platform APIs는 본문의 `execution.timeoutMs`와 앱이 보낸 `Request-Timeout-Ms` 헤더 중 짧은 쪽으로 deadline을 정하고, Runtime에 남은 시간을 `Request-Timeout-Ms`로 넘긴다. Runtime은 다시 모델 경로에 남은 시간을 넘긴다. 모델 경로는 그 시간과 자체 상한(5초) 중 짧은 쪽만 upstream을 기다리고, 넘으면 upstream 연결을 끊고 504 `UPSTREAM_TIMEOUT`을 돌려준다([ADR-038](../adr/ADR-038.md)).
 
 upstream 실패는 시간 초과 504, 연결 실패 503 `UPSTREAM_UNAVAILABLE`, 5xx·깨진 응답 502 `UPSTREAM_ERROR`로 나눈다. 모델 호출은 외부에 남는 효과가 없는 읽기 호출이라 모델 경로가 deadline 안에서 최대 3회(0.05초, 0.1초 간격) 시도한다. 4xx와 시간 초과는 다시 시도하지 않는다. Platform APIs는 다시 시도하지 않고 모델 경로의 502·503·504를 그대로 전한다. 오류 응답에는 upstream 주소나 원문 오류를 넣지 않는다.
 
@@ -39,7 +43,7 @@ upstream 실패는 시간 초과 504, 연결 실패 503 `UPSTREAM_UNAVAILABLE`, 
 
 ## 스켈레톤 지도 (K0)
 
-[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent 등록(K1), 토큰 발급(K3), Agent 호출(K2), Agent Gateway(S0~S6b) 단계가 초록이고, 나머지 6단계는 섹션 K4~K9에서 하나씩 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
+[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent 등록(K1), 토큰 발급(K3), Agent 호출(K2), 실행(K4), Agent Gateway(S0~S6b) 단계가 초록이고, 나머지 5단계는 섹션 K5~K9에서 하나씩 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
 
 서비스끼리 주고받는 형식은 표준을 따른다. 따르는 표준과 버전은 [STANDARDS.md](STANDARDS.md)에 고정한다. 거부·장애 시나리오에는 막는 위험의 OWASP Agentic Top 10 번호(`owasp`)를 붙이고, `make scenarios` 표와 `make demo` 화면에 함께 보인다.
 
@@ -70,6 +74,14 @@ PostgreSQL 표 `agent_cards`에 (이름, 버전)마다 한 줄이다. 새 버전
 교환은 사용자가 가진 scope 안에서만 해 준다(넓으면 `invalid_scope`). actor가 없거나 사람 토큰이면, subject가 변조됐거나 이미 교환한 위임 토큰이면 거부한다. 오류는 RFC 6749의 `{"error", "error_description"}`이다.
 
 정문 API는 Bearer 토큰의 서명, 발급자, 대상(`agent-platform`), 만료, 필수 클레임을 검증한다. 토큰이 없거나 변조·만료됐거나, 도구용 위임 토큰처럼 대상이 다르면 401(`WWW-Authenticate: Bearer`)이다. tenant는 본문이 아니라 토큰이 정하므로, 본문의 `context.tenantId`가 토큰의 `tenant_id`와 다르면 403이다.
+
+## Agent Runtime (K4)
+
+`impl/runtime/runtime.py`는 Agent 코드를 실행하는 별도 프로세스다. 정문 API는 Agent의 Manifest(신원 방식, 필요한 scope, 데이터 분류)만 읽고 Agent 코드는 불러오지 않는다. 정책·멱등성을 확인한 뒤 실행 요청(runtime envelope와 앱의 `Idempotency-Key`)에 내부 서명을 붙여 `POST /v1/executions`로 보내고, Runtime만 Agent 코드를 불러와 실행한다. Agent가 모델·도구를 부르면 Runtime이 Agent Gateway의 모델·도구 경로로 보낸다. 서명이 없거나 틀린 실행 요청은 403이고 Agent를 실행하지 않는다.
+
+실행마다 A2A 1.0 Task 하나를 PostgreSQL 표 `tasks`에 기록한다. Task id는 `invocationId`다. 상태는 요청을 받으면 `TASK_STATE_SUBMITTED`, Agent를 돌리기 직전 `TASK_STATE_WORKING`, 끝나면 `TASK_STATE_COMPLETED`(출력은 `artifacts[0].parts[0].data`) 또는 `TASK_STATE_FAILED`(`metadata.error`에 상태·오류 코드)다. 지나온 상태는 `metadata.stateHistory`에 남는다. 저장하기 전에 공식 `a2a-sdk`의 `Task` 타입으로 사양에 맞는지 확인한다. DB에 있으므로 Runtime을 다시 띄워도 Task는 남는다. 내부용 `GET /v1/tasks/<invocationId>`로 읽고, 이 요청에도 서명(대상 `{"taskId": …}`)이 필요하다.
+
+Runtime의 실패(정책 거부, upstream 실패, Agent 실패)는 같은 상태·코드·설명으로 앱까지 전하고, `Retry-After`도 전한다. Runtime에 연결이 안 되면 503 `Agent Runtime unreachable`이다.
 
 ## Agent Platform APIs (K2)
 
@@ -128,7 +140,10 @@ make skeleton                  # 관통 시나리오 10단계가 어디까지 �
 - circuit과 rate limit 상태는 프로세스 메모리에만 있다. 모델 경로를 여러 개 띄우면 한도가 그 수만큼 늘고 circuit도 따로 열린다. 수평 확장 때 공유 저장소로 옮긴다.
 - circuit 기준(연속 3번, 1초)과 한도(1초 5번)는 코드 상수다. 운영 값은 upstream·tenant별 설정으로 받는다(TBD).
 - timeout은 소켓 동작(연결, 읽기 한 번)마다 걸린다. 조금씩 흘려 보내는 upstream은 deadline을 넘길 수 있다. 실제 upstream을 붙일 때 전체 시간 상한을 둔다.
-- Platform APIs는 토큰을 검증한 뒤 호출을 참조 구현 Runtime에 넘기는데, 참조 구현은 토큰의 사용자 대신 예제 identity로 실행한다. K4(Runtime)에서 토큰의 신원을 넘긴다.
+- Platform APIs는 토큰을 검증한 뒤 정책 확인을 참조 구현 Platform에 넘기는데, 참조 구현은 토큰의 사용자 대신 예제 identity로 실행한다. 정책을 옮기는 K6(Guardrails)에서 토큰의 신원을 넘긴다.
+- Agent는 모두 Runtime 프로세스 하나에서 돈다. 정문 API와는 분리되지만 Agent끼리는 분리되지 않는다. 실제는 Agent마다 컨테이너나 microVM이다.
+- Runtime은 동기 실행만 한다. Task는 기록만 하고, 앱이 Task를 직접 조회하거나 취소하는 API(A2A `tasks/get`, `tasks/cancel`)와 `input-required` 같은 중간 상태는 아직 없다. contextId도 대화 묶음 없이 `invocationId`와 같다.
+- Runtime은 Agent 폴더를 로컬에서 읽는다. Registry에 등록된 버전을 배포 저장소에서 받아 오지 않는다.
 - 위임 토큰(RFC 8693)은 발급만 하고, 도구 경로는 아직 내부 HMAC 서명과 프로세스 안 Credential Broker를 쓴다. K5(MCP 도구)에서 도구 경로가 위임 토큰을 검증하게 바꾼다.
 - IdP stub의 사용자 로그인은 비밀번호 없는 password grant 흉내이고, workload 토큰은 attestation 없이 발급한다. 실제는 OIDC 로그인(Keycloak, Entra 등)과 SPIRE 같은 workload 발급자다.
 - pending을 죽은 것으로 보는 6초는 도구 경로의 upstream 상한(5초)에 묶인 코드 상수다. 상한을 설정으로 받게 되면 함께 옮긴다.

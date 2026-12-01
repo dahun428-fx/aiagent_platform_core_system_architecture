@@ -255,6 +255,7 @@ class SkeletonRunTests(unittest.TestCase):
                 mock.patch.dict(skeleton.CHECKS, {"register": lambda stack, step: (True, "정상"),
                                                   "token": lambda stack, step: (True, "정상"),
                                                   "invoke": lambda stack, step: (True, "정상"),
+                                                  "run": lambda stack, step: (True, "정상"),
                                                   "gateway": lambda stack, step: (False, "고장")}):
             results = skeleton.run_journey()
         gateway = next(r for r in results if r["id"] == "gateway")

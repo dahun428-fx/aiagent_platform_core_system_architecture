@@ -1,10 +1,12 @@
-"""impl/ 서비스들이 함께 쓰는 도구: 참조 구현 모듈 로딩, 작은 JSON HTTP 서버와 클라이언트, 내부 구간 서명."""
+"""impl/ 서비스들이 함께 쓰는 도구: 참조 구현 모듈 로딩, 작은 JSON HTTP 서버와 클라이언트, 내부 구간 서명과 서명한 호출."""
 from __future__ import annotations
 
 import hmac
 import importlib.util
 import json
 import sys
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -17,6 +19,11 @@ DATABASE_ENV = "IMPL_DATABASE_URL"  # 도구 경로 effect ledger가 쓰는 Post
 SIGNATURE_HEADER = "X-Internal-Signature"
 TIMEOUT_HEADER = "Request-Timeout-Ms"  # 호출자에게 남은 시간(ms). 계약 0.2.0(ADR-038)
 MAX_BODY = 65536  # 요청 본문 최대 크기(64KB). 이보다 크면 거부한다.
+# 받는 쪽이 남은 시간에 맞춰 먼저 504를 돌려줄 수 있도록, 보내는 쪽은 그보다 조금 더 기다린다.
+ANSWER_MARGIN_S = 0.1
+# 요청 스레드마다 지금 처리 중인 Agent 호출의 deadline(time.monotonic 기준)과 앱에 돌려줄 Retry-After를 담는다.
+# ThreadingHTTPServer는 요청 하나를 스레드 하나가 끝까지 처리하므로, 중간 코드를 고치지 않고 다음 구간 호출까지 전달된다.
+current = threading.local()
 
 
 # examples/ 의 참조 구현을 한 번만 불러와 모두가 공유한다.
@@ -113,3 +120,42 @@ def send(req, timeout):
         raise ConnectionError(str(exc)) from exc
     except OSError as exc:  # 요청은 이미 보냈는데 답을 읽다가 연결이 끊겼다
         raise ResponseLost(str(exc)) from exc
+
+
+# 내부 서비스(Runtime, Gateway 경로)에 서명한 요청을 보내고 (상태, 헤더, 본문)을 돌려준다.
+#   본문 전체에 서명해서, 받는 쪽이 identity·policy가 중간에 바뀌지 않았음을 확인할 수 있게 한다.
+#   남은 시간(current.deadline)을 Request-Timeout-Ms로 넘기고, 이미 다 썼으면 보내지 않고 504.
+#   받는 쪽이 먼저 504를 줄 수 있게 margin만큼 더 기다리고, 그래도 답이 없으면 504, 연결이 안 되면 503.
+# 재시도는 하지 않는다(단계마다 재시도하면 횟수가 곱해진다). 응답 상태의 의미는 부르는 쪽이 정한다.
+def post_signed(url, body, key, traceparent, idempotency_key, name, margin=ANSWER_MARGIN_S):
+    fault = load_ref().Fault
+    headers = {"traceparent": traceparent, "Idempotency-Key": idempotency_key, SIGNATURE_HEADER: sign(key, body)}
+    deadline = getattr(current, "deadline", None)
+    left = None if deadline is None else deadline - time.monotonic()
+    if left is not None and left * 1000 < 1:
+        raise fault(504, "UPSTREAM_TIMEOUT", "Invocation deadline exceeded")
+    if left is not None:
+        headers[TIMEOUT_HEADER] = str(int(left * 1000))
+    try:
+        return call_json("POST", url, body, headers, timeout=(left if left is not None else 5.0) + margin)
+    except TimeoutError:
+        raise fault(504, "UPSTREAM_TIMEOUT", f"{name} timed out") from None
+    except ConnectionError:
+        raise fault(503, "UPSTREAM_UNAVAILABLE", f"{name} unreachable") from None
+
+
+# 응답의 Retry-After(초)를 앱 응답까지 전하도록 담아 둔다. 서버의 end_headers가 current.retry_after를 헤더로 붙인다.
+def keep_retry_after(headers):
+    value = {k.lower(): v for k, v in headers.items()}.get("retry-after")
+    if value and value.isascii() and value.isdigit():
+        current.retry_after = value
+
+
+# 이 플랫폼이 아는 Agent 폴더: 참조 구현 예제 agent-demo, templates/agents, impl/agents.
+# 정문 API는 이 폴더들의 Manifest만 읽고, Runtime은 코드까지 불러온다. shortcut: 배포 저장소 대신 로컬 폴더를 읽는다.
+def agent_dirs():
+    ref = load_ref()
+    dirs = [ref.BUILTIN_AGENTS / "agent-demo"]
+    for parent in (ROOT / "templates" / "agents", Path(__file__).resolve().parent / "agents"):
+        dirs += [d for d in sorted(parent.iterdir()) if (d / "agent-manifest.json").is_file()]
+    return dirs

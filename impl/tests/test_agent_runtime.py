@@ -106,6 +106,15 @@ class AgentRuntimeTests(unittest.TestCase):
                                  (403, "FORBIDDEN", "Internal signature missing or invalid"))
                 self.assertEqual(self.task(envelope["invocationId"])[0], 404)
 
+    # 앱의 Idempotency-Key(requestKey)가 없으면 도구 호출 키를 만들 수 없으므로 422이고 Task를 남기지 않는다.
+    def test_missing_request_key_is_rejected(self):
+        envelope = self.envelope()
+        body = {"envelope": envelope}
+        status, _, problem = call_json("POST", self.stack.urls["agent-runtime"] + "/v1/executions", body,
+                                       {SIGNATURE_HEADER: sign(self.stack.internal_key, body)})
+        self.assertEqual((status, problem["code"]), (422, "VALIDATION_ERROR"))
+        self.assertEqual(self.task(envelope["invocationId"])[0], 404)
+
     # Task 읽기도 서명이 없으면 403(실행 기록에는 사용자 입력과 출력이 있다).
     def test_task_lookup_requires_signature(self):
         envelope = self.envelope()

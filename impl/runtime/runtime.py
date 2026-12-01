@@ -1,0 +1,266 @@
+"""Agent Runtime: Agent 코드를 정문 API와 다른 프로세스에서 실행하고, 실행마다 A2A 1.0 Task 상태를 PostgreSQL에 기록한다.
+
+POST /v1/executions        정문 API가 보낸 실행 요청 {"envelope": runtime envelope, "requestKey": 앱의 Idempotency-Key}
+                           내부 서명(X-Internal-Signature)이 없거나 틀리면 403. 성공하면 Agent 결과(result), 실패하면 RFC 9457.
+GET  /v1/tasks/<taskId>    기록된 Task(A2A 1.0 JSON). 서명 대상은 {"taskId": <taskId>}.
+GET  /_audit               이 프로세스의 감사 기록(로컬 시나리오 확인용)
+
+Task 상태(A2A 1.0 TaskState): 받으면 TASK_STATE_SUBMITTED, Agent를 돌리기 직전 TASK_STATE_WORKING,
+끝나면 TASK_STATE_COMPLETED(출력을 artifact로) 또는 TASK_STATE_FAILED(오류 상태·코드를 metadata.error로).
+지나온 상태는 metadata.stateHistory에 남긴다. Task id는 invocationId이고, 대화 묶음이 아직 없어서 contextId도 같은 값이다.
+
+Agent 코드는 참조 구현의 Runtime(ref.Runtime)으로 돌리고, 모델·도구 호출만 Agent Gateway 서비스(모델 경로, 도구 경로)로 HTTP를 거쳐 보낸다.
+shortcut: Agent는 모두 이 프로세스 하나에서 돈다. 정문 API와는 분리되지만 Agent끼리는 분리되지 않는다(실제는 Agent마다 컨테이너·microVM).
+"""
+from __future__ import annotations
+
+import argparse
+import hmac
+import os
+import re
+import sys
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import psycopg  # noqa: E402
+from a2a.types import Task  # noqa: E402
+from google.protobuf.json_format import ParseDict  # noqa: E402
+from psycopg.types.json import Jsonb  # noqa: E402
+
+from common import (DATABASE_ENV, KEY_ENV, SIGNATURE_HEADER, TIMEOUT_HEADER, JsonHandler, agent_dirs, current,  # noqa: E402
+                    keep_retry_after, load_ref, post_signed, serve, sign)
+
+ref = load_ref()
+TASK_PATH = re.compile(r"/v1/tasks/(inv-[0-9a-f]{32})")
+# 모델 경로가 돌려준 upstream 실패 상태와 오류 코드(계약 0.2.0, ADR-038)
+UPSTREAM_FAULTS = {429: "RATE_LIMITED", 502: "UPSTREAM_ERROR", 503: "UPSTREAM_UNAVAILABLE", 504: "UPSTREAM_TIMEOUT"}
+
+
+# Gateway 경로의 거부·실패 응답을 Fault로 바꾼다. 정책 거부 403과 Gateway가 정한 upstream 실패(429·502·503·504)는
+# 같은 상태로 전하고 Retry-After도 앱 응답까지 전한다. 그 밖의 응답이면 None(부르는 쪽이 정한다).
+def gateway_fault(status, headers, name):
+    if status == 403:
+        return ref.Fault(403, "FORBIDDEN", "Policy denied")
+    if status in UPSTREAM_FAULTS:
+        keep_retry_after(headers)
+        return ref.Fault(status, UPSTREAM_FAULTS[status], "Rate limit exceeded" if status == 429 else f"{name.capitalize()} upstream failed")
+    return None
+
+
+class HttpModelRoute:
+    """ref.ModelGateway.invoke 와 같은 모양의 함수를 HTTP로 구현한다. 오류 응답은 다시 ref.Fault 로 바꾼다.
+
+    이 클래스로 바꿔 끼우기만 하면 Runtime 코드는 손대지 않고 모델 호출이 네트워크를 넘게 된다.
+    """
+
+    def __init__(self, base_url, key):
+        self.base_url = base_url.rstrip("/")
+        self.key = key  # 모델 경로와 공유하는 서명 키
+
+    # Agent가 모델을 부를 때마다 실행된다: model-request를 만들어 모델 경로 서비스로 보낸다.
+    def invoke(self, content, identity, policy, traceparent):
+        body = {"capability": "chat", "messages": [{"role": "user", "content": content}],
+                "identity": identity, "policy": policy, "traceparent": traceparent}
+        # shortcut: 모델 호출마다 새 키를 만들어서 앱이 재시도해도 여기서는 중복이 걸러지지 않는다.
+        #           모델 호출은 외부 효과가 없어 지금은 문제가 없다. 비용 중복을 막아야 할 때 앱 키로부터 만든다.
+        status, headers, out = post_signed(self.base_url + "/v1/model-invocations", body, self.key, traceparent,
+                                           "model-" + uuid.uuid4().hex, "Agent Gateway model route")
+        if fault := gateway_fault(status, headers, "model"):
+            raise fault
+        # 모델 경로의 그 밖의 응답(4xx, 500, 계약에 안 맞는 200)은 우리 쪽 upstream이 잘못 답한 것이므로 502.
+        if status != 200:
+            raise ref.Fault(502, "UPSTREAM_ERROR", "Model route failed")
+        try:
+            ref.validate("model-result", out)
+        except ref.Fault:
+            raise ref.Fault(502, "UPSTREAM_ERROR", "Model route returned an invalid result") from None
+        return out
+
+
+class HttpToolRoute:
+    """ref.ToolGateway.invoke 와 같은 모양의 함수를 HTTP로 구현한다. Runtime이 만든 tool-invoke를 그대로 도구 경로로 보낸다.
+
+    Runtime은 앱의 Idempotency-Key에 ":tool-<순번>"을 붙여 도구 호출 키를 만들므로, 앱이 같은 키로 다시 보내면
+    도구 경로의 effect ledger가 같은 키를 보고 도구를 다시 실행하지 않는다.
+    """
+
+    def __init__(self, base_url, key):
+        self.base_url = base_url.rstrip("/")
+        self.key = key  # 도구 경로와 공유하는 서명 키
+
+    def invoke(self, request):
+        status, headers, out = post_signed(self.base_url + "/v1/tool-invocations", request, self.key, request["traceparent"],
+                                           request["idempotencyKey"], "Agent Gateway tool route")
+        if fault := gateway_fault(status, headers, "tool"):
+            raise fault
+        # 같은 키를 다른 인자로 보냈으면 409를 그대로 전한다(호출자 책임).
+        if status == 409:
+            raise ref.Fault(409, "CONFLICT", "Idempotency key reused for different tool request")
+        # 같은 키 요청이 아직 실행 중(202). 동기 호출이라 기다릴 수 없으므로 잠시 뒤 다시 보내라고 알린다.
+        if status == 202:
+            current.retry_after = "1"
+            raise ref.Fault(503, "UPSTREAM_UNAVAILABLE", "Same tool request still in progress")
+        if status != 200:
+            raise ref.Fault(502, "UPSTREAM_ERROR", "Tool route failed")
+        try:
+            ref.validate("tool-result", out)
+        except ref.Fault:
+            raise ref.Fault(502, "UPSTREAM_ERROR", "Tool route returned an invalid result") from None
+        return out
+
+
+# Task 저장소: PostgreSQL 표 tasks에 Task 하나당 한 줄(A2A 1.0 Task JSON). 상태가 바뀔 때마다 같은 줄을 덮어쓴다.
+class TaskStore:
+    def __init__(self, url):
+        self.url = url
+        with self.connect() as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS tasks (task_id text PRIMARY KEY, agent_id text NOT NULL,"
+                         " task jsonb NOT NULL, updated_at timestamptz NOT NULL DEFAULT now())")
+
+    # 호출마다 새 연결을 연다(autocommit). shortcut: 연결 풀이 없다. Registry, 호출 결과 저장소와 같다.
+    def connect(self):
+        return psycopg.connect(self.url, autocommit=True, connect_timeout=5)
+
+    # Task를 저장한다. 저장하기 전에 공식 A2A SDK의 Task 타입으로 사양에 맞는지 확인한다(안 맞으면 ParseError).
+    def save(self, task):
+        ParseDict(task, Task())
+        with self.connect() as conn:
+            conn.execute("INSERT INTO tasks (task_id, agent_id, task) VALUES (%s, %s, %s) ON CONFLICT (task_id)"
+                         " DO UPDATE SET task = EXCLUDED.task, updated_at = now()",
+                         (task["id"], task["metadata"]["agentId"], Jsonb(task)))
+
+    # Task 하나. 없으면 None.
+    def get(self, task_id):
+        with self.connect() as conn:
+            row = conn.execute("SELECT task FROM tasks WHERE task_id = %s", (task_id,)).fetchone()
+        return row[0] if row else None
+
+
+# 실행 하나의 Task 기록. 상태를 바꿀 때마다 move()로 새 상태를 더하고 저장한다.
+class TaskRecord:
+    def __init__(self, store, envelope):
+        self.store = store
+        self.task = {"id": envelope["invocationId"], "contextId": envelope["invocationId"], "status": {},
+                     "metadata": {"agentId": envelope["agentId"], "agentVersion": envelope["agentVersion"],
+                                  "traceparent": envelope["traceparent"], "stateHistory": []}}
+
+    # 상태를 바꾸고(지나온 상태에 더하고) 저장한다. output이 있으면 artifact로, error가 있으면 metadata.error로 남긴다.
+    def move(self, state, output=None, error=None):
+        now = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        self.task["status"] = {"state": state, "timestamp": now}
+        self.task["metadata"]["stateHistory"].append(state)
+        if output is not None:
+            self.task["artifacts"] = [{"artifactId": "output", "parts": [{"data": output}]}]
+        if error is not None:
+            self.task["metadata"]["error"] = error
+        self.store.save(self.task)
+
+
+# Runtime 서버를 만든다. Agent 폴더를 모두 불러오고(코드 실행은 여기서만), 모델·도구 호출은 Gateway 서비스로 보낸다.
+def make_server(gateway_url, tools_url, key, database_url, port=0):
+    audit = []
+
+    # 감사 기록: 참조 구현 Platform.record와 같은 허용 필드만 남긴다(사용자 입력·출력은 남기지 않음).
+    def record(component, traceparent, fields):
+        allowed = {"tenantId", "invocationId", "decisionId", "toolId", "provider"}
+        audit.append({"component": component, "traceparent": traceparent, **{k: v for k, v in fields.items() if k in allowed}})
+
+    agents = {}
+    for agent_dir in agent_dirs():
+        agent = ref.load_agent(agent_dir)
+        agents[agent["id"]] = agent
+    runtime = ref.Runtime(HttpModelRoute(gateway_url, key), HttpToolRoute(tools_url, key), record)
+    store = TaskStore(database_url)
+
+    # 서명 확인. compare_digest는 비교 시간이 일정해서, 응답 시간으로 서명을 한 글자씩 맞춰 보는 공격을 막는다.
+    def check_signature(signature, signed):
+        if not signature or not hmac.compare_digest(signature, sign(key, signed)):
+            raise ref.Fault(403, "FORBIDDEN", "Internal signature missing or invalid")
+
+    class Handler(JsonHandler):
+        # Gateway가 준 Retry-After를 응답 헤더에 끼워 넣는다(정문 API가 받아 앱까지 전한다).
+        def end_headers(self):
+            if getattr(current, "retry_after", None):
+                self.send_header("Retry-After", current.retry_after)
+            super().end_headers()
+
+        def fail(self, exc):
+            self.send_json(exc.status, exc.problem(self.headers.get("traceparent")), "application/problem+json")
+
+        # GET: 기동 확인, 감사 기록, Task 조회(서명 필요).
+        def do_GET(self):
+            current.retry_after = None
+            try:
+                if self.path == "/health/ready":
+                    self.send_json(200, {"status": "ok"})
+                elif self.path == "/_audit":
+                    self.send_json(200, list(audit))
+                elif match := TASK_PATH.fullmatch(self.path):
+                    check_signature(self.headers.get(SIGNATURE_HEADER), {"taskId": match[1]})
+                    task = store.get(match[1])
+                    if task is None:
+                        raise ref.Fault(404, "NOT_FOUND", "Task not found")
+                    self.send_json(200, task)
+                else:
+                    raise ref.Fault(404, "NOT_FOUND", "Unknown path")
+            except ref.Fault as exc:
+                self.fail(exc)
+
+        # POST /v1/executions: 서명 확인 → 실행 요청 검사 → Task SUBMITTED → WORKING → Agent 실행 → COMPLETED 또는 FAILED.
+        # deadline은 정문 API가 넘긴 Request-Timeout-Ms(남은 시간)이고, 모델 경로에 다시 남은 시간을 넘긴다.
+        def do_POST(self):
+            current.retry_after = None
+            try:
+                if self.path != "/v1/executions":
+                    raise ref.Fault(404, "NOT_FOUND", "Unknown path")
+                body = self.read_json()
+                check_signature(self.headers.get(SIGNATURE_HEADER), body)
+                if not isinstance(body, dict) or not isinstance(body.get("requestKey"), str) or not body["requestKey"].strip():
+                    raise ref.Fault(422, "VALIDATION_ERROR", "requestKey is required")
+                envelope = body.get("envelope")
+                ref.validate("runtime", envelope)
+                agent = agents.get(envelope["agentId"])
+                if agent is None:
+                    raise ref.Fault(404, "NOT_FOUND", "Agent is not deployed to the Runtime")
+                timeout = self.headers.get(TIMEOUT_HEADER)
+                current.deadline = time.monotonic() + int(timeout) / 1000 if timeout and timeout.isdigit() else None
+                task = TaskRecord(store, envelope)
+                task.move("TASK_STATE_SUBMITTED")
+                task.move("TASK_STATE_WORKING")
+                try:
+                    result = runtime.execute(envelope, agent, body["requestKey"])
+                except ref.Fault as exc:
+                    task.move("TASK_STATE_FAILED", error={"status": exc.status, "code": exc.code})
+                    raise
+                finally:
+                    current.deadline = None
+                task.move("TASK_STATE_COMPLETED", output=result["output"])
+                self.send_json(200, result)
+            except ref.Fault as exc:
+                self.fail(exc)
+            except (ValueError, TypeError):
+                self.fail(ref.Fault(400, "VALIDATION_ERROR", "Malformed request"))
+            except Exception:  # 예상하지 못한 오류(DB 끊김 등). 내부 사정은 응답에 넣지 않는다.
+                self.fail(ref.Fault(500, "UPSTREAM_UNAVAILABLE", "Internal error"))
+            finally:
+                current.retry_after = None
+
+    return serve(Handler, port)
+
+
+# 단독 실행: 첫 줄에 포트 번호를 출력한다. stack.py가 이 줄을 읽어 주소를 안다.
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--gateway", required=True)
+    parser.add_argument("--tools", required=True)
+    parser.add_argument("--port", type=int, default=0)
+    args = parser.parse_args()
+    for name in (KEY_ENV, DATABASE_ENV):
+        if not os.environ.get(name):
+            sys.exit(f"{name} is required")
+    server = make_server(args.gateway, args.tools, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port)
+    print(server.server_address[1], flush=True)
+    server.serve_forever()
