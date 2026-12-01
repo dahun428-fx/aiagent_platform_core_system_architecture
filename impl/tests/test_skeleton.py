@@ -165,7 +165,7 @@ class SkeletonRunTests(unittest.TestCase):
         self.addCleanup(issuer.server_close)
         self.addCleanup(issuer.shutdown)
         for label, fault in broken.items():
-            traces = []
+            traces, reads = [], []
 
             class FakePlatform(JsonHandler):
                 # 호출은 언제나 성공한다. 받은 traceparent를 기억해 감사 기록에 쓴다.
@@ -222,7 +222,7 @@ class SkeletonRunTests(unittest.TestCase):
         self.addCleanup(issuer.server_close)
         self.addCleanup(issuer.shutdown)
         for label, fault in broken.items():
-            traces = []
+            traces, reads = [], []
 
             class FakePlatform(JsonHandler):
                 # 호출은 성공하고, 결과 내용은 fault["content"](기본: 도구가 준 지급 상태가 들어 있음)
@@ -329,14 +329,16 @@ class SkeletonRunTests(unittest.TestCase):
         import skeleton
         broken = {"no spans": {"drop": "all"}, "cut under front door": {"orphan": "invoke_agent"},
                   "no tool span": {"drop": "execute_tool"}, "no chat span": {"drop": "chat"},
-                  "no gen_ai attributes": {"plain": True}}
+                  "no gen_ai attributes": {"plain": True},
+                  # 정문 span은 맨 마지막에 끝나 늦게 온다. 다른 span이 먼저 와도 정문 span까지 기다려 green이어야 한다.
+                  "front span arrives late (green)": {"late": "POST"}}
         from identity import idp  # 확인 함수가 사용자 토큰을 받아 쓰므로 실제 IdP stub을 띄운다
         issuer = idp.make_server(0)
         threading.Thread(target=issuer.serve_forever, daemon=True).start()
         self.addCleanup(issuer.server_close)
         self.addCleanup(issuer.shutdown)
         for label, fault in broken.items():
-            traces = []
+            traces, reads = [], []
 
             class FakePlatform(JsonHandler):
                 # 호출은 성공하고 받은 traceparent를 기억한다
@@ -349,6 +351,7 @@ class SkeletonRunTests(unittest.TestCase):
             class FakeCollector(JsonHandler):
                 # 올바른 트리(정문 → invoke_agent → execute_tool·chat)에서 fault대로 span을 빼거나 부모를 끊거나 속성을 지운다
                 def do_GET(self):
+                    reads.append(1)
                     app_span = traces[-1].split("-")[2]
                     tree = [("POST /v1/agents/{agentId}/invocations", "f1", app_span, "platform-api", {}),
                             ("invoke_agent invoice-summary", "a1", "f1", "agent-runtime", {"gen_ai.operation.name": "invoke_agent"}),
@@ -357,7 +360,8 @@ class SkeletonRunTests(unittest.TestCase):
                     spans = [{"name": n, "spanId": i, "parentSpanId": "zz" if fault.get("orphan") and n.startswith(fault["orphan"]) else p,
                               "service": svc, "attributes": {} if fault.get("plain") else a}
                              for n, i, p, svc, a in tree
-                             if fault.get("drop") != "all" and not (fault.get("drop") and n.startswith(fault["drop"]))]
+                             if fault.get("drop") != "all" and not (fault.get("drop") and n.startswith(fault["drop"]))
+                             and not (fault.get("late") and len(reads) == 1 and n.startswith(fault["late"]))]
                     self.send_json(200 if spans else 404, {"traceId": "x", "spans": spans})
 
             servers = [serve(FakePlatform, 0), serve(FakeCollector, 0)]
@@ -375,7 +379,7 @@ class SkeletonRunTests(unittest.TestCase):
                     server.shutdown()
                     server.server_close()
             with self.subTest(label):
-                self.assertFalse(passed)
+                self.assertEqual(passed, "late" in fault)
 
     # evaluate 단계는 계약 모양이 아닌 평가 결과, 분류 없는 실패, 맞지 않는 점수, 저장되지 않은 결과를 통과시키지 않는다.
     # 평가 실행(evaluate.evaluate)을 고장 낸 보고서로 바꾸고, Registry 자리에는 저장을 흉내 내는 가짜 서버를 둔다.

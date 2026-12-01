@@ -220,7 +220,7 @@ def check_trace(stack, step):
     while time.monotonic() < deadline:
         code, _, out = call_json("GET", f"{stack.urls['otel-collector']}/v1/traces/{trace.split('-')[1]}")
         spans = out["spans"] if code == 200 else []
-        if all(named(spans, w) for w in wanted):
+        if all(named(spans, w) for w in ("POST",) + wanted):  # 정문 span은 맨 마지막에 끝나므로 그것까지 기다린다
             break
         time.sleep(0.1)
     found = {w: named(spans, w) for w in ("POST",) + wanted}
