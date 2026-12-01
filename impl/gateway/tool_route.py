@@ -11,6 +11,10 @@ GET  /health/ready           기동 확인
 같은 멱등성 키는 PostgreSQL effect ledger(ledger.py)로 한 번만 실행한다. 이 프로세스를 재시작해도 기록이 남는다.
 쓰기 도구의 응답을 잃으면 결과를 unknown_outcome으로 저장하고 다시 실행하지 않는다.
 upstream 은 --upstream 으로 받은 가짜 도구 서버, DB 주소는 환경 변수 IMPL_DATABASE_URL, 서명 키는 IMPL_INTERNAL_KEY.
+
+MCP 도구(protocol mcp, 지금은 청구서 조회 invoice-lookup)는 --mcp 로 받은 MCP 서버를 공식 MCP SDK 클라이언트로 부른다(tools/call).
+이때 Runtime이 요청 헤더 Authorization에 실어 보낸 위임 토큰(RFC 8693, 대상이 그 MCP 서버)을 그대로 MCP 서버에 내고,
+토큰 검증은 MCP 서버(resource server)가 한다. 토큰이 없으면 MCP 서버를 부르지 않고 403, MCP 서버가 거부해도 403이다.
 """
 from __future__ import annotations
 
@@ -25,6 +29,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import anyio  # noqa: E402
+import httpx2  # noqa: E402
+from mcp import Client  # noqa: E402
+from mcp.client.streamable_http import streamable_http_client  # noqa: E402
+
 from common import (DATABASE_ENV, KEY_ENV, SIGNATURE_HEADER, TIMEOUT_HEADER, JsonHandler, ResponseLost,  # noqa: E402
                     call_json, load_ref, serve, sign)
 from ledger import EffectLedger  # noqa: E402
@@ -35,7 +44,9 @@ ref = load_ref()
 # shortcut: 도구 목록이 코드에 고정돼 있다. Agent Factory의 도구 Registry가 생기면 거기서 읽는다.
 SEARCH = ref.load("tool-descriptor")
 TICKET = {**SEARCH, "toolId": "tool-ticket", "resource": "tool-ticket", "effect": "write", "allowedScopes": ["tools.write"]}
-TOOLS = {(d["toolId"], d["version"]): d for d in [SEARCH, TICKET]}
+# 청구서 조회: MCP 서버(impl/tools/invoice_mcp.py)의 도구. 위임 토큰으로만 부른다.
+INVOICE = {**SEARCH, "toolId": "invoice-lookup", "version": "1.0.0", "protocol": "mcp", "resource": "invoice-lookup"}
+TOOLS = {(d["toolId"], d["version"]): d for d in [SEARCH, TICKET, INVOICE]}
 # 도구 → 가짜 도구 서버의 경로
 UPSTREAM_PATHS = {"tool-search": "/v1/search", "tool-ticket": "/v1/tickets"}
 # unknown_outcome 결과에 넣는 설명(tool-result 계약상 output.content가 비어 있으면 안 된다)
@@ -57,6 +68,44 @@ def tool_result(body, trace, status, content):
 # 승인한 뒤 인자를 바꾸면 digest가 달라져 그 승인으로는 실행할 수 없다.
 def subject_digest(body):
     return ref.canonical_digest({k: body[k] for k in ("toolId", "version", "arguments")})
+
+
+# ExceptionGroup을 풀어 안쪽 예외들을 돌려준다.
+def leaves(exc):
+    if isinstance(exc, BaseExceptionGroup):
+        return [leaf for inner in exc.exceptions for leaf in leaves(inner)]
+    return [exc]
+
+
+# MCP 서버의 도구 하나를 공식 MCP SDK 클라이언트로 부르고 결과 텍스트를 돌려준다. budget(초) 안에 끝나지 않으면 504.
+# SDK는 HTTP 401·403을 일반 오류로 바꾸므로, 응답 상태는 httpx 응답 훅으로 직접 본다.
+# 프록시·CA 같은 환경 변수는 쓰지 않는다(trust_env=False): MCP 서버는 내부 주소다.
+def call_mcp(url, token, traceparent, name, arguments, budget):
+    statuses = []
+
+    async def note(response):
+        statuses.append(response.status_code)
+
+    async def go():
+        with anyio.fail_after(budget):
+            async with httpx2.AsyncClient(headers={"Authorization": "Bearer " + token, "traceparent": traceparent},
+                                          event_hooks={"response": [note]}, trust_env=False) as http:
+                async with Client(streamable_http_client(url, http_client=http)) as mcp:
+                    return await mcp.call_tool(name, arguments)
+
+    try:
+        result = anyio.run(go)
+    except TimeoutError:
+        raise ref.Fault(504, "UPSTREAM_TIMEOUT", "Tool upstream timed out") from None
+    except Exception as exc:  # SDK는 오류를 TaskGroup의 ExceptionGroup으로 감싸서 던진다
+        if any(code in (401, 403) for code in statuses):
+            raise ref.Fault(403, "FORBIDDEN", "Tool rejected the delegated token") from None
+        if any(isinstance(e, httpx2.ConnectError) for e in leaves(exc)):
+            raise ref.Fault(503, "UPSTREAM_UNAVAILABLE", "Tool upstream unreachable") from None
+        raise ref.Fault(502, "UPSTREAM_ERROR", "Tool upstream returned an invalid response") from None
+    if result.is_error or not result.content or not getattr(result.content[0], "text", ""):
+        raise ref.Fault(502, "UPSTREAM_ERROR", "Tool upstream returned an error")
+    return result.content[0].text
 
 
 class CredentialBroker(ref.CredentialBroker):
@@ -89,8 +138,9 @@ class CredentialBroker(ref.CredentialBroker):
 class ToolRoute:
     """도구 경로의 실제 처리 로직. HTTP 처리와 분리해 두어 테스트에서 바로 부를 수 있다."""
 
-    def __init__(self, upstream, key, database_url):
+    def __init__(self, upstream, key, database_url, mcp_url=None):
         self.upstream = upstream.rstrip("/")
+        self.mcp_url = mcp_url  # MCP 도구를 둔 MCP 서버의 엔드포인트
         self.key = key  # Platform과 공유하는 서명 키
         self.ledger = EffectLedger(database_url)
         self.audit = []
@@ -107,7 +157,7 @@ class ToolRoute:
 
     # 도구 호출 한 번: 서명 → 입력 검사 → 도구 승인 → 권한 → 쓰기 승인 → 멱등성(ledger) → 자격증명 → upstream 실행 → 결과 저장.
     # 결과가 None이면 같은 키 요청이 아직 실행 중이라는 뜻이다(HTTP 202).
-    def invoke(self, body, header_key, traceparent, signature, timeout_header=None):
+    def invoke(self, body, header_key, traceparent, signature, timeout_header=None, authorization=None):
         # 0) 서명 확인. 없거나 틀리면 본문의 identity·policy를 믿을 수 없으므로 아무것도 하지 않고 403.
         if not signature or not hmac.compare_digest(signature, sign(self.key, body)):
             raise ref.Fault(403, "FORBIDDEN", "Internal signature missing or invalid")
@@ -126,6 +176,10 @@ class ToolRoute:
         # 3) 승인된 도구인가: 등록돼 있고, 정책이 그 자원을 허용해야 한다.
         if tool is None or tool["resource"] not in policy["allowedResources"]:
             raise ref.Fault(403, "FORBIDDEN", "Tool not approved")
+        # MCP 도구는 사용자 대신 이 Agent가 받은 위임 토큰이 있어야 부른다. 토큰 검증은 MCP 서버가 한다.
+        token = authorization[len("Bearer "):] if authorization and authorization.startswith("Bearer ") else None
+        if tool["protocol"] == "mcp" and not token:
+            raise ref.Fault(403, "FORBIDDEN", "Delegated token is required for this tool")
         # 쓰기 도구는 이 호출에 묶인 승인이 있어야 한다: 같은 tenant, 같은 invocationId, 같은 요청(digest), 같은 정책 버전, 만료 전.
         # shortcut: 승인 기록은 /_approvals로 바로 넣는다. 승인자 권한(reviewer role) 검사는 승인 API(submitApproval)를 만들 때 넣는다.
         if tool["effect"] == "write":
@@ -162,7 +216,7 @@ class ToolRoute:
         # 5) 이 요청이 실행 권리를 얻었다. upstream이 요청을 받지 못한 것이 확실한 실패면 줄을 지워(release)
         #    같은 키로 다시 시도할 수 있게 한다. 쓰기 도구의 응답을 잃은 경우는 execute가 unknown_outcome 결과를 돌려준다.
         try:
-            result = self.execute(body, tool, policy, trace, budget)
+            result = self.execute(body, tool, policy, trace, budget, token)
         except BaseException:
             self.ledger.release(ledger_key)
             raise
@@ -176,7 +230,7 @@ class ToolRoute:
     # 오류 대신 unknown_outcome 결과를 돌려준다. 보내기 전의 연결 실패만 503(실행 안 됨이 확실)이다.
     # shortcut: 도구 호출은 재시도하지 않는다. 앱이나 Runtime이 같은 키로 다시 보내면 ledger가 중복을 막아 준다.
     #           unknown_outcome을 실제 결과로 확정하는 reconciliation은 2단계(Runtime)에서 한다.
-    def execute(self, body, tool, policy, trace, budget):
+    def execute(self, body, tool, policy, trace, budget, token=None):
         identity = body["identity"]
         lease = self.broker.issue({"identity": identity, "toolId": body["toolId"], "toolVersion": body["version"],
                                    "resource": tool["resource"], "scopes": tool["allowedScopes"],
@@ -184,6 +238,8 @@ class ToolRoute:
                                   policy, trace)
         self.broker.consume(lease["credentialRef"], identity["workloadId"], body["invocationId"], tool["resource"])
         write = tool["effect"] == "write"
+        if tool["protocol"] == "mcp":  # 읽기 도구라 실패하면 오류로 돌려준다(unknown_outcome은 쓰기 도구에만)
+            return tool_result(body, trace, "succeeded", call_mcp(self.mcp_url, token, trace, body["toolId"], body["arguments"], budget))
 
         try:
             status, _, out = call_json("POST", self.upstream + UPSTREAM_PATHS[body["toolId"]], body["arguments"],
@@ -211,8 +267,8 @@ class ToolRoute:
 
 
 # HTTP 서버를 만든다. port 0이면 OS가 빈 포트를 골라 준다.
-def make_server(upstream, key, database_url, port=0):
-    route = ToolRoute(upstream, key, database_url)
+def make_server(upstream, key, database_url, port=0, mcp_url=None):
+    route = ToolRoute(upstream, key, database_url, mcp_url)
 
     class Handler(JsonHandler):
         # GET: 기동 확인과 감사 기록 조회만 있다.
@@ -239,7 +295,8 @@ def make_server(upstream, key, database_url, port=0):
                 if self.path != "/v1/tool-invocations":
                     raise ref.Fault(404, "NOT_FOUND", "Unknown path")
                 out = route.invoke(self.read_json(), self.headers.get("Idempotency-Key"), trace,
-                                   self.headers.get(SIGNATURE_HEADER), self.headers.get(TIMEOUT_HEADER))
+                                   self.headers.get(SIGNATURE_HEADER), self.headers.get(TIMEOUT_HEADER),
+                                   self.headers.get("Authorization"))
                 if out is None:
                     self.send_response(202)
                     self.send_header("Retry-After", "1")
@@ -262,12 +319,13 @@ def make_server(upstream, key, database_url, port=0):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--upstream", required=True)
+    parser.add_argument("--mcp", help="MCP 도구를 둔 MCP 서버의 엔드포인트")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
     # 서명 키와 DB 주소가 없으면 안전하게 동작할 수 없으므로 아예 뜨지 않는다.
     for name in (KEY_ENV, DATABASE_ENV):
         if not os.environ.get(name):
             sys.exit(f"{name} is required")
-    server = make_server(args.upstream, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port)
+    server = make_server(args.upstream, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port, args.mcp)
     print(server.server_address[1], flush=True)
     server.serve_forever()

@@ -131,9 +131,11 @@ def send(req, timeout):
 #   남은 시간(current.deadline)을 Request-Timeout-Ms로 넘기고, 이미 다 썼으면 보내지 않고 504.
 #   받는 쪽이 먼저 504를 줄 수 있게 margin만큼 더 기다리고, 그래도 답이 없으면 504, 연결이 안 되면 503.
 # 재시도는 하지 않는다(단계마다 재시도하면 횟수가 곱해진다). 응답 상태의 의미는 부르는 쪽이 정한다.
-def post_signed(url, body, key, traceparent, idempotency_key, name, margin=ANSWER_MARGIN_S):
+# extra_headers는 서명 대상이 아닌 헤더(예: 도구 경로로 보내는 위임 토큰 Authorization)다.
+def post_signed(url, body, key, traceparent, idempotency_key, name, margin=ANSWER_MARGIN_S, extra_headers=None):
     fault = load_ref().Fault
-    headers = {"traceparent": traceparent, "Idempotency-Key": idempotency_key, SIGNATURE_HEADER: sign(key, body)}
+    headers = {**(extra_headers or {}), "traceparent": traceparent, "Idempotency-Key": idempotency_key,
+               SIGNATURE_HEADER: sign(key, body)}
     deadline = getattr(current, "deadline", None)
     left = None if deadline is None else deadline - time.monotonic()
     if left is not None and left * 1000 < 1:

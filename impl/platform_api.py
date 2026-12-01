@@ -63,10 +63,12 @@ class HttpRuntime:
         self.base_url = base_url.rstrip("/")
         self.key = key  # Runtime과 공유하는 서명 키
 
-    # 실행 요청을 서명해 보낸다. Runtime은 남은 시간에 맞춰 모델 경로를 기다리므로, 여기서는 그보다 한 번 더 margin을 둔다.
+    # 실행 요청을 서명해 보낸다. 검증한 앱 사용자 토큰(subjectToken)도 함께 보낸다: Runtime이 MCP 도구용 위임 토큰을
+    # 교환할 때 subject로만 쓴다(RFC 8693). 서명한 내부 구간이고, 도구 쪽으로는 이 토큰이 가지 않는다. Runtime은 남은 시간에 맞춰 모델 경로를 기다리므로, 여기서는 그보다 한 번 더 margin을 둔다.
     # Runtime이 돌려준 Problem(정책 거부, upstream 실패, Agent 실패)은 같은 상태·코드·설명으로 앱에 전하고 Retry-After도 전한다.
     def execute(self, envelope, agent, request_key):
-        status, headers, out = post_signed(self.base_url + "/v1/executions", {"envelope": envelope, "requestKey": request_key},
+        body = {"envelope": envelope, "requestKey": request_key, "subjectToken": getattr(current, "subject_token", None)}
+        status, headers, out = post_signed(self.base_url + "/v1/executions", body,
                                            self.key, envelope["traceparent"], request_key, "Agent Runtime", 2 * ANSWER_MARGIN_S)
         if status == 200:
             return out
@@ -233,6 +235,7 @@ def make_server(runtime_url, registry_url, idp_url, key, database_url, port=0):
             trace = self.headers.get("traceparent")
             try:
                 claims = self.authenticate()
+                current.subject_token = self.headers["Authorization"][len("Bearer "):]
                 match = INVOKE_PATH.fullmatch(self.path)
                 if not match:
                     raise ref.Fault(404, "NOT_FOUND", "Unknown path")
@@ -261,7 +264,7 @@ def make_server(runtime_url, registry_url, idp_url, key, database_url, port=0):
             except Exception:  # 예상하지 못한 오류(DB 끊김 등). 내부 사정은 응답에 넣지 않는다.
                 self.fail(ref.Fault(500, "UPSTREAM_UNAVAILABLE", "Internal error"))
             finally:
-                current.retry_after = None
+                current.retry_after = current.subject_token = None
 
     return serve(Handler, port)
 

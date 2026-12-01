@@ -1,6 +1,7 @@
 """Agent Runtime: Agent 코드를 정문 API와 다른 프로세스에서 실행하고, 실행마다 A2A 1.0 Task 상태를 PostgreSQL에 기록한다.
 
-POST /v1/executions        정문 API가 보낸 실행 요청 {"envelope": runtime envelope, "requestKey": 앱의 Idempotency-Key}
+POST /v1/executions        정문 API가 보낸 실행 요청 {"envelope": runtime envelope, "requestKey": 앱의 Idempotency-Key,
+                           "subjectToken": 앱 사용자 토큰(MCP 도구용 토큰 교환에만 씀)}
                            내부 서명(X-Internal-Signature)이 없거나 틀리면 403. 성공하면 Agent 결과(result), 실패하면 RFC 9457.
 GET  /v1/tasks/<taskId>    기록된 Task(A2A 1.0 JSON). 서명 대상은 {"taskId": <taskId>}.
 GET  /_audit               이 프로세스의 감사 기록(로컬 시나리오 확인용)
@@ -10,6 +11,10 @@ Task 상태(A2A 1.0 TaskState): 받으면 TASK_STATE_SUBMITTED, Agent를 돌리�
 지나온 상태는 metadata.stateHistory에 남긴다. Task id는 invocationId이고, 대화 묶음이 아직 없어서 contextId도 같은 값이다.
 
 Agent 코드는 참조 구현의 Runtime(ref.Runtime)으로 돌리고, 모델·도구 호출만 Agent Gateway 서비스(모델 경로, 도구 경로)로 HTTP를 거쳐 보낸다.
+MCP 도구(--mcp로 받은 MCP 서버의 invoice-lookup)를 부를 때는 Runtime이 Agent 대신 위임 토큰을 받는다(RFC 8693):
+정문 API가 실행 요청에 실어 보낸 사용자 토큰(subjectToken)과 이 Agent의 workload 토큰(actor)을 IdP에 내고,
+대상이 그 MCP 서버 하나(RFC 8707 resource)이고 scope가 tools.read인 60초짜리 토큰을 받아 도구 경로에 Authorization으로 보낸다.
+사용자 토큰은 토큰 교환에만 쓰고 도구 쪽으로는 보내지 않는다(token passthrough 금지).
 shortcut: Agent는 모두 이 프로세스 하나에서 돈다. 정문 API와는 분리되지만 Agent끼리는 분리되지 않는다(실제는 Agent마다 컨테이너·microVM).
 """
 from __future__ import annotations
@@ -31,6 +36,7 @@ from a2a.types import Task  # noqa: E402
 from google.protobuf.json_format import ParseDict  # noqa: E402
 from psycopg.types.json import Jsonb  # noqa: E402
 
+from identity import client  # noqa: E402
 from common import (DATABASE_ENV, KEY_ENV, SIGNATURE_HEADER, TIMEOUT_HEADER, JsonHandler, agent_dirs, current,  # noqa: E402
                     keep_retry_after, load_ref, post_signed, serve, sign)
 
@@ -88,13 +94,29 @@ class HttpToolRoute:
     도구 경로의 effect ledger가 같은 키를 보고 도구를 다시 실행하지 않는다.
     """
 
-    def __init__(self, base_url, key):
+    def __init__(self, base_url, key, idp_url=None, mcp_tools=None):
         self.base_url = base_url.rstrip("/")
         self.key = key  # 도구 경로와 공유하는 서명 키
+        self.idp_url = idp_url
+        self.mcp_tools = mcp_tools or {}  # MCP 도구 id → 그 MCP 서버의 엔드포인트(위임 토큰의 대상)
+
+    # MCP 도구용 위임 토큰을 받는다: 실행 요청의 사용자 토큰(subject) + 이 Agent의 workload 토큰(actor) → 대상 resource 하나, tools.read.
+    def delegated_token(self, agent_id, resource):
+        subject = getattr(current, "subject_token", None)
+        if not subject:
+            raise ref.Fault(403, "FORBIDDEN", "No user token to delegate")
+        try:
+            return client.exchange(self.idp_url, subject, client.workload_token(self.idp_url, agent_id), resource, "tools.read")
+        except client.TokenError:
+            raise ref.Fault(403, "FORBIDDEN", "Delegation denied") from None
+        except (ConnectionError, TimeoutError):
+            raise ref.Fault(503, "UPSTREAM_UNAVAILABLE", "Identity provider unreachable") from None
 
     def invoke(self, request):
+        resource = self.mcp_tools.get(request["toolId"])
+        extra = {"Authorization": "Bearer " + self.delegated_token(request["identity"]["agentId"], resource)} if resource else None
         status, headers, out = post_signed(self.base_url + "/v1/tool-invocations", request, self.key, request["traceparent"],
-                                           request["idempotencyKey"], "Agent Gateway tool route")
+                                           request["idempotencyKey"], "Agent Gateway tool route", extra_headers=extra)
         if fault := gateway_fault(status, headers, "tool"):
             raise fault
         # 같은 키를 다른 인자로 보냈으면 409를 그대로 전한다(호출자 책임).
@@ -173,7 +195,8 @@ class TaskRecord:
 
 
 # Runtime 서버를 만든다. Agent 폴더를 모두 불러오고(코드 실행은 여기서만), 모델·도구 호출은 Gateway 서비스로 보낸다.
-def make_server(gateway_url, tools_url, key, database_url, port=0):
+# idp_url과 mcp_url이 있으면 MCP 도구(invoice-lookup)를 위임 토큰으로 부를 수 있다.
+def make_server(gateway_url, tools_url, key, database_url, port=0, idp_url=None, mcp_url=None):
     audit = []
 
     # 감사 기록: 참조 구현 Platform.record와 같은 허용 필드만 남긴다(사용자 입력·출력은 남기지 않음).
@@ -185,7 +208,8 @@ def make_server(gateway_url, tools_url, key, database_url, port=0):
     for agent_dir in agent_dirs():
         agent = ref.load_agent(agent_dir)
         agents[agent["id"]] = agent
-    runtime = ref.Runtime(HttpModelRoute(gateway_url, key), HttpToolRoute(tools_url, key), record)
+    mcp_tools = {"invoice-lookup": mcp_url} if mcp_url else {}
+    runtime = ref.Runtime(HttpModelRoute(gateway_url, key), HttpToolRoute(tools_url, key, idp_url, mcp_tools), record)
     store = TaskStore(database_url)
 
     # 서명 확인. compare_digest는 비교 시간이 일정해서, 응답 시간으로 서명을 한 글자씩 맞춰 보는 공격을 막는다.
@@ -240,6 +264,7 @@ def make_server(gateway_url, tools_url, key, database_url, port=0):
                     raise ref.Fault(404, "NOT_FOUND", "Agent is not deployed to the Runtime")
                 timeout = self.headers.get(TIMEOUT_HEADER)
                 current.deadline = time.monotonic() + int(timeout) / 1000 if timeout and timeout.isdigit() else None
+                current.subject_token = body.get("subjectToken")  # MCP 도구용 토큰 교환에만 쓴다
                 task = TaskRecord(store, envelope)
                 task.move("TASK_STATE_SUBMITTED")
                 task.move("TASK_STATE_WORKING")
@@ -249,7 +274,7 @@ def make_server(gateway_url, tools_url, key, database_url, port=0):
                     task.move("TASK_STATE_FAILED", error={"status": exc.status, "code": exc.code})
                     raise
                 finally:
-                    current.deadline = None
+                    current.deadline = current.subject_token = None
                 task.move("TASK_STATE_COMPLETED", output=result["output"])
                 self.send_json(200, result)
             except ref.Fault as exc:
@@ -269,11 +294,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--gateway", required=True)
     parser.add_argument("--tools", required=True)
+    parser.add_argument("--idp", help="위임 토큰을 받을 IdP")
+    parser.add_argument("--mcp", help="MCP 도구를 둔 MCP 서버의 엔드포인트")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
     for name in (KEY_ENV, DATABASE_ENV):
         if not os.environ.get(name):
             sys.exit(f"{name} is required")
-    server = make_server(args.gateway, args.tools, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port)
+    server = make_server(args.gateway, args.tools, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port, args.idp, args.mcp)
     print(server.server_address[1], flush=True)
     server.serve_forever()

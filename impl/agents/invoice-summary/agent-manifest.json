@@ -22,7 +22,9 @@
   },
   "capabilities": {
     "type": "message",
-    "tools": [],
+    "tools": [
+      "invoice-lookup"
+    ],
     "knowledge": [],
     "agents": []
   },
