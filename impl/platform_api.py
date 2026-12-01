@@ -37,6 +37,7 @@ ID = r"[a-z][a-z0-9.-]{1,63}"  # Agent 이름(Registry와 같은 규칙)
 AGENT_PATH = re.compile(f"/v1/agents/({ID})")
 INVOKE_PATH = re.compile(f"/v1/agents/({ID})/invocations")
 RESULT_PATH = re.compile(f"/v1/agents/({ID})/invocations/(inv-[0-9a-f]{{32}})")
+REGISTRY_WAIT_S = 2.0  # Registry 확인을 기다리는 상한(초). 로컬 스켈레톤용 값이다.
 # 모델 경로가 남은 시간에 맞춰 먼저 504를 돌려줄 수 있도록, 여기서는 그보다 조금 더 기다린다.
 ANSWER_MARGIN_S = 0.1
 # 모델 경로가 돌려준 upstream 실패 상태와 오류 코드(계약 0.2.0, ADR-038)
@@ -178,17 +179,22 @@ class InvocationStore:
 
 
 # Registry에서 그 Agent의 최신 Agent Card를 읽는다. 등록되지 않았으면 404, Registry에 닿지 않으면 503(등록 여부를 모르므로 호출하지 않음).
-# 이번 호출의 deadline(current.deadline)이 있으면 남은 시간까지만 기다리고, 넘기면 504.
+# Registry는 최대 2초(REGISTRY_WAIT_S) 기다리되, 이번 호출의 deadline(current.deadline)이 더 이르면 그때까지만 기다린다.
+# 기다리다 끝났을 때: deadline 때문에 끊었으면 앱의 시간이 다 된 것이라 504, 2초 상한에 걸렸으면 Registry 장애라 503.
 def registered_card(registry_url, agent_id, traceparent):
     deadline = getattr(current, "deadline", None)
-    left = 2.0 if deadline is None else min(2.0, deadline - time.monotonic())
-    if left <= 0:
+    left = None if deadline is None else deadline - time.monotonic()
+    if left is not None and left <= 0:
         raise ref.Fault(504, "UPSTREAM_TIMEOUT", "Invocation deadline exceeded")
+    deadline_bound = left is not None and left < REGISTRY_WAIT_S
     try:
         status, _, card = call_json("GET", f"{registry_url}/v1/agents/{agent_id}", None,
-                                    {"traceparent": traceparent} if traceparent else None, timeout=left)
+                                    {"traceparent": traceparent} if traceparent else None,
+                                    timeout=left if deadline_bound else REGISTRY_WAIT_S)
     except TimeoutError:
-        raise ref.Fault(504, "UPSTREAM_TIMEOUT", "Agent Registry timed out") from None
+        if deadline_bound:
+            raise ref.Fault(504, "UPSTREAM_TIMEOUT", "Invocation deadline exceeded") from None
+        raise ref.Fault(503, "UPSTREAM_UNAVAILABLE", "Agent Registry unreachable") from None
     except ConnectionError:
         raise ref.Fault(503, "UPSTREAM_UNAVAILABLE", "Agent Registry unreachable") from None
     if status == 404:

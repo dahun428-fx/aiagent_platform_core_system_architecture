@@ -113,6 +113,23 @@ class PlatformApiTests(unittest.TestCase):
         self.assertEqual((status, problem["code"]), (504, "UPSTREAM_TIMEOUT"))
         self.assertLess(time.monotonic() - started, 0.39)
 
+    # Registry가 앱의 시간이 남았는데도 답하지 않으면(Registry 대기 상한 2초) 시간 초과가 아니라 Registry 장애라 503이다.
+    # Windows는 닫힌 포트에 연결할 때 거부당하기까지 약 2초를 다시 시도하므로 연결 실패가 이 경우로 나타난다.
+    def test_silent_registry_is_503_when_time_is_left(self):
+        import socket
+        import platform_api
+        silent = socket.create_server(("127.0.0.1", 0))  # 연결은 받지만 아무 답도 하지 않는 서버
+        self.addCleanup(silent.close)
+        server = platform_api.make_server(self.stack.urls["model-route"], self.stack.urls["tool-route"],
+                                          f"http://127.0.0.1:{silent.getsockname()[1]}", self.stack.internal_key,
+                                          self.stack.database_url)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        status, _, problem = call_json("POST", f"http://127.0.0.1:{server.server_address[1]}/v1/agents/agent-demo/invocations",
+                                       load_ref().load("invocation"), {**AUTH, "Idempotency-Key": "test-silent"}, timeout=10)
+        self.assertEqual((status, problem["code"]), (503, "UPSTREAM_UNAVAILABLE"))
+
     # Registry에 연결이 안 되면 등록 여부를 모르므로 호출하지 않고 503.
     def test_unreachable_registry_is_503(self):
         import platform_api
