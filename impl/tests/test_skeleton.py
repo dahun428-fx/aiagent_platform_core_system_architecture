@@ -393,7 +393,8 @@ class SkeletonRunTests(unittest.TestCase):
         broken = {"record off contract": ({**good, "evaluation": {k: v for k, v in record.items() if k != "traceId"}}, True),
                   "failure without class": ({**good, "cases": [{**c, "failures": []} for c in cases]}, True),
                   "score does not add up": ({**good, "evaluation": {**record, "score": 1.0}}, True),
-                  "case not graded": ({**good, "cases": cases[:4]}, True),
+                  # 점수는 채점한 4개 기준으로 맞춰 둔다(점수 확인이 아니라 과제 수 확인이 잡아야 한다)
+                  "case not graded": ({**good, "evaluation": {**record, "score": 0.5}, "cases": cases[:4]}, True),
                   "not stored": (good, False)}
         for label, (report, keeps) in broken.items():
             stored = []
