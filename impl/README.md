@@ -35,6 +35,12 @@ upstream 실패는 시간 초과 504, 연결 실패 503 `UPSTREAM_UNAVAILABLE`, 
 
 실행 도중 worker가 죽으면 처리 중(pending) 줄이 남는다. 살아 있는 실행은 upstream을 5초보다 오래 기다리지 않으므로, 6초보다 오래된 pending은 실행하던 worker가 죽은 것으로 본다(DB 시계 기준). 그 키로 다음 요청이 오면 읽기 도구는 줄을 지우고 다시 실행하고, 쓰기 도구는 실행됐는지 모르므로 `unknown_outcome`으로 확정한다. 6초 전에는 202다.
 
+## 스켈레톤 지도 (K0)
+
+[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent Gateway 단계(S0~S6b)만 초록이고, 나머지 9단계는 섹션 K1~K9에서 하나씩 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
+
+서비스끼리 주고받는 형식은 표준을 따른다. 따르는 표준과 버전은 [STANDARDS.md](STANDARDS.md)에 고정한다. 거부·장애 시나리오에는 막는 위험의 OWASP Agentic Top 10 번호(`owasp`)를 붙이고, `make scenarios` 표와 `make demo` 화면에 함께 보인다.
+
 ## PostgreSQL
 
 도구 경로에는 PostgreSQL이 필요하다. 둘 중 하나를 고른다.
@@ -48,6 +54,7 @@ upstream 실패는 시간 초과 504, 연결 실패 503 `UPSTREAM_UNAVAILABLE`, 
 make setup                     # 처음 한 번: .venv 생성 + requirements-dev.txt 설치(uv가 있으면 uv 사용)
 make demo                      # 스택을 띄우고 브라우저에서 시나리오 화면(http://127.0.0.1:8700)을 연다
 make scenarios                 # 같은 시나리오를 터미널 표로 실행한다
+make skeleton                  # 관통 시나리오 10단계가 어디까지 만들어졌는지 표로 본다
 ```
 
 `make demo` 화면은 열리자마자 모든 시나리오를 실행하고, 시나리오마다 요청, 기대값과 실제값 비교, trace id, 가짜 upstream 호출 횟수, 같은 trace id로 남은 감사 기록을 보여 준다. `다시 실행` 버튼으로 하나만, `모두 실행`으로 전부 다시 돌린다. 오른쪽 위가 `초록 N개, 빨강 0개`이면 통과다. Ctrl-C로 화면 서버와 스택을 함께 끈다.

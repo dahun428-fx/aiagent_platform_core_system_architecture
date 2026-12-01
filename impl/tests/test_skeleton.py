@@ -63,6 +63,18 @@ class SkeletonRunTests(unittest.TestCase):
         self.assertEqual(states, {step: ("green" if step == "gateway" else "missing") for step in STEPS})
         self.assertEqual(skeleton.exit_code(results), 0)
 
+    # 확인 함수가 실패를 돌려준 단계는 빨강이다(스택은 띄우지 않고 가짜로 바꿔 빠르게 본다).
+    def test_failing_check_turns_red(self):
+        import contextlib
+        from unittest import mock
+        import skeleton
+        with mock.patch.object(skeleton, "Stack", contextlib.nullcontext), \
+                mock.patch.dict(skeleton.CHECKS, {"gateway": lambda stack, step: (False, "고장")}):
+            results = skeleton.run_journey()
+        gateway = next(r for r in results if r["id"] == "gateway")
+        self.assertEqual((gateway["state"], gateway["detail"]), ("red", "고장"))
+        self.assertEqual(skeleton.exit_code(results), 1)
+
     # 만든 단계가 하나라도 실패하면 종료 코드는 1이다. "아직 없음"만 있으면 0이다.
     def test_exit_code_fails_only_on_built_red_steps(self):
         import skeleton

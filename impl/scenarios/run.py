@@ -168,7 +168,7 @@ def run_scenario(stack, scenario):
         checks += [(prefix + name, e, a) for name, e, a in step_checks]
 
     results = [{"name": n, "expected": e, "actual": a, "passed": e == a} for n, e, a in checks]
-    return {"id": scenario["id"], "title": scenario["title"], "slice": scenario.get("slice"),
+    return {"id": scenario["id"], "title": scenario["title"], "slice": scenario.get("slice"), "owasp": scenario.get("owasp", []),
             "passed": all(r["passed"] for r in results), "traceId": trace.split("-")[1], "status": status,
             "elapsedMs": elapsed_ms, "checks": results, "response": body, "audit": audit}
 
@@ -253,10 +253,11 @@ def run_all(path=SCENARIOS):
 
 # 터미널용 표: 시나리오마다 한 줄, 틀린 항목은 기대·실제를 덧붙이고, 마지막에 초록·빨강 개수와 감사 기록을 출력한다.
 def print_table(results):
-    print(f"{'결과':4} {'조각':4} {'시나리오':16} {'상태':4} {'시간':>7} trace id")
+    print(f"{'결과':4} {'조각':4} {'시나리오':16} {'상태':4} {'시간':>7} {'trace id':32} OWASP")
     for r in results:
         mark = "초록" if r["passed"] else "빨강"
-        print(f"{mark:4} {r['slice'] or '-':4} {r['title']:16} {r['status']:<4} {str(r['elapsedMs']) + 'ms':>7} {r['traceId']}")
+        print(f"{mark:4} {r['slice'] or '-':4} {r['title']:16} {r['status']:<4} {str(r['elapsedMs']) + 'ms':>7} {r['traceId']:32}"
+              f" {' '.join(r['owasp'])}")
         for c in r["checks"]:
             if not c["passed"]:
                 print(f"       {c['name']}: 기대 {c['expected']!r}, 실제 {c['actual']!r}")
