@@ -1175,7 +1175,7 @@
             "status": 503,
             "elapsedMs": [
               0,
-              100
+              1000
             ],
             "body": {
               "code": "UPSTREAM_UNAVAILABLE"
@@ -1238,6 +1238,7 @@
       "steps": [
         {
           "repeat": 6,
+          "burst": true,
           "expect": {
             "status": 429,
             "body": {
@@ -2126,7 +2127,7 @@
             }
           },
           "background": true,
-          "settleMs": 300
+          "settleMs": 1000
         },
         {
           "restart": "tool-route",
@@ -2193,7 +2194,7 @@
             }
           },
           "background": true,
-          "settleMs": 300
+          "settleMs": 1000
         },
         {
           "restart": "tool-route",

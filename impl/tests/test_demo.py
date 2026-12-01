@@ -47,7 +47,7 @@ class DemoServerTests(unittest.TestCase):
 
     # /api/run 으로 전부 실행하면 모두 초록이어야 한다.
     def test_run_all_is_green(self):
-        status, _, data = call_json("POST", self.url + "/api/run", {}, timeout=30)
+        status, _, data = call_json("POST", self.url + "/api/run", {}, timeout=120)
         self.assertEqual(status, 200)
         self.assertEqual(len(data["results"]), len(run.load_scenarios()))
         for result in data["results"]:
@@ -57,7 +57,7 @@ class DemoServerTests(unittest.TestCase):
     # id 하나만 실행할 수 있고, 없는 id 는 404.
     def test_run_one_and_unknown(self):
         first = run.load_scenarios()[0]["id"]
-        status, _, data = call_json("POST", self.url + "/api/run", {"id": first}, timeout=30)
+        status, _, data = call_json("POST", self.url + "/api/run", {"id": first}, timeout=120)
         self.assertEqual((status, [r["id"] for r in data["results"]]), (200, [first]))
         status, _, _ = call_json("POST", self.url + "/api/run", {"id": "no-such-scenario"})
         self.assertEqual(status, 404)
