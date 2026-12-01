@@ -519,7 +519,9 @@
         },
         "auditComponents": {
           "platform-api": [
-            "agent-gateway",
+            "agent-gateway"
+          ],
+          "agent-runtime": [
             "runtime"
           ],
           "model-route": [
@@ -562,7 +564,9 @@
         },
         "auditComponents": {
           "platform-api": [
-            "agent-gateway",
+            "agent-gateway"
+          ],
+          "agent-runtime": [
             "runtime"
           ],
           "model-route": [
@@ -793,7 +797,9 @@
         },
         "auditComponents": {
           "platform-api": [
-            "agent-gateway",
+            "agent-gateway"
+          ],
+          "agent-runtime": [
             "runtime"
           ],
           "model-route": []
@@ -851,7 +857,9 @@
         },
         "auditComponents": {
           "platform-api": [
-            "agent-gateway",
+            "agent-gateway"
+          ],
+          "agent-runtime": [
             "runtime"
           ],
           "model-route": []
@@ -900,7 +908,9 @@
         },
         "auditComponents": {
           "platform-api": [
-            "agent-gateway",
+            "agent-gateway"
+          ],
+          "agent-runtime": [
             "runtime"
           ],
           "model-route": []
@@ -949,7 +959,9 @@
         },
         "auditComponents": {
           "platform-api": [
-            "agent-gateway",
+            "agent-gateway"
+          ],
+          "agent-runtime": [
             "runtime"
           ],
           "model-route": []
@@ -998,7 +1010,9 @@
         },
         "auditComponents": {
           "platform-api": [
-            "agent-gateway",
+            "agent-gateway"
+          ],
+          "agent-runtime": [
             "runtime"
           ],
           "model-route": []
@@ -1044,7 +1058,9 @@
         },
         "auditComponents": {
           "platform-api": [
-            "agent-gateway",
+            "agent-gateway"
+          ],
+          "agent-runtime": [
             "runtime"
           ],
           "model-route": [
@@ -1101,7 +1117,9 @@
         },
         "auditComponents": {
           "platform-api": [
-            "agent-gateway",
+            "agent-gateway"
+          ],
+          "agent-runtime": [
             "runtime"
           ],
           "model-route": []
@@ -1170,7 +1188,9 @@
             },
             "auditComponents": {
               "platform-api": [
-                "agent-gateway",
+                "agent-gateway"
+              ],
+              "agent-runtime": [
                 "runtime"
               ],
               "model-route": []
@@ -1231,7 +1251,9 @@
             },
             "auditComponents": {
               "platform-api": [
-                "agent-gateway",
+                "agent-gateway"
+              ],
+              "agent-runtime": [
                 "runtime"
               ],
               "model-route": []
@@ -1320,7 +1342,9 @@
         },
         "auditComponents": {
           "platform-api": [
-            "agent-gateway",
+            "agent-gateway"
+          ],
+          "agent-runtime": [
             "runtime"
           ],
           "model-route": [

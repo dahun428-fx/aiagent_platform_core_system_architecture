@@ -106,7 +106,7 @@ class PlatformApiTests(unittest.TestCase):
         threading.Thread(target=registry.serve_forever, daemon=True).start()
         self.addCleanup(registry.server_close)
         self.addCleanup(registry.shutdown)
-        server = platform_api.make_server(self.stack.urls["model-route"], self.stack.urls["tool-route"],
+        server = platform_api.make_server(self.stack.urls["agent-runtime"],
                                           f"http://127.0.0.1:{registry.server_address[1]}", self.stack.urls["idp"],
                                           self.stack.internal_key,
                                           self.stack.database_url)
@@ -127,7 +127,7 @@ class PlatformApiTests(unittest.TestCase):
         import platform_api
         silent = socket.create_server(("127.0.0.1", 0))  # 연결은 받지만 아무 답도 하지 않는 서버
         self.addCleanup(silent.close)
-        server = platform_api.make_server(self.stack.urls["model-route"], self.stack.urls["tool-route"],
+        server = platform_api.make_server(self.stack.urls["agent-runtime"],
                                           f"http://127.0.0.1:{silent.getsockname()[1]}", self.stack.urls["idp"],
                                           self.stack.internal_key,
                                           self.stack.database_url)
@@ -141,7 +141,7 @@ class PlatformApiTests(unittest.TestCase):
     # Registry에 연결이 안 되면 등록 여부를 모르므로 호출하지 않고 503.
     def test_unreachable_registry_is_503(self):
         import platform_api
-        server = platform_api.make_server(self.stack.urls["model-route"], self.stack.urls["tool-route"], "http://127.0.0.1:9",
+        server = platform_api.make_server(self.stack.urls["agent-runtime"], "http://127.0.0.1:9",
                                           self.stack.urls["idp"], self.stack.internal_key, self.stack.database_url)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
@@ -149,6 +149,40 @@ class PlatformApiTests(unittest.TestCase):
         status, _, problem = call_json("POST", f"http://127.0.0.1:{server.server_address[1]}/v1/agents/agent-demo/invocations",
                                        load_ref().load("invocation"), {**AUTH, "Idempotency-Key": "test-unreachable"})
         self.assertEqual((status, problem["code"]), (503, "UPSTREAM_UNAVAILABLE"))
+
+
+    # Runtime에 연결이 안 되면 Agent를 실행할 곳이 없으므로 503. 정문 API가 대신 실행하지 않는다.
+    def test_unreachable_runtime_is_503(self):
+        import platform_api
+        server = platform_api.make_server("http://127.0.0.1:9", self.stack.urls["agent-registry"], self.stack.urls["idp"],
+                                          self.stack.internal_key, self.stack.database_url)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        status, _, problem = call_json("POST", f"http://127.0.0.1:{server.server_address[1]}/v1/agents/agent-demo/invocations",
+                                       load_ref().load("invocation"), {**AUTH, "Idempotency-Key": "test-no-runtime"})
+        self.assertEqual((status, problem["code"], problem["detail"]), (503, "UPSTREAM_UNAVAILABLE", "Agent Runtime unreachable"))
+
+
+class FrontDoorAgentCodeTests(unittest.TestCase):
+    """정문 API는 Agent의 Manifest(신원·scope·분류)만 읽고 Agent 코드는 불러오지 않는다. 코드는 Runtime 프로세스에서만 돈다."""
+
+    # 불러오는 순간 표시 파일을 만드는 Agent를 두고, 정문 API가 그 폴더를 읽은 뒤에도 표시 파일이 없는지 본다.
+    def test_front_door_reads_manifest_without_loading_code(self):
+        import shutil
+        import tempfile
+        import platform_api
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        agent = root / "invoice-summary"
+        shutil.copytree(IMPL / "agents" / "invoice-summary", agent, ignore=shutil.ignore_patterns("__pycache__"))
+        marker = root / "loaded"
+        code = (agent / "agent.py").read_text(encoding="utf-8")
+        (agent / "agent.py").write_text(f"open({str(marker)!r}, 'w').close()\n" + code, encoding="utf-8")
+        records = platform_api.agent_records([agent])
+        self.assertEqual(records["invoice-summary"]["manifest"]["metadata"]["id"], "invoice-summary")
+        self.assertNotIn("adapter", records["invoice-summary"])
+        self.assertFalse(marker.exists())
 
 
 if __name__ == "__main__":
