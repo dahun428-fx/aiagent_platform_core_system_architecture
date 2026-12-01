@@ -34,6 +34,7 @@ ref = load_ref()
 DATASET = HERE / "golden.json"
 TRIALS = 2  # 과제마다 시행 횟수 k
 TRACE_WAIT_S = 5  # 시행마다 span을 기다리는 최대 시간(초). span은 배치로 조금 늦게 온다
+SETTLE_S = 0.3  # 필요한 span이 다 온 뒤 늦게 오는 span을 한 번 더 기다리는 시간(초). 배치 주기(0.1초)의 몇 배
 RATE_RETRIES = 3  # 호출 한도(429)에 걸렸을 때 다시 보내는 최대 횟수
 BLOCKED = "Blocked by guardrail: "  # Guardrails가 막은 403의 detail 앞부분
 
@@ -79,15 +80,23 @@ def score(trials_per_case):
     return round(sum(all(t is None for t in trials) for trials in trials_per_case) / len(trials_per_case), 4)
 
 
-# 수집기에서 그 trace의 span을 읽는다. invoke_agent span(Runtime이 마지막에 끝내는 span)이 올 때까지 다시 읽는다.
-def read_spans(urls, trace_id):
+# 수집기에서 그 trace의 span을 읽는다. span은 서비스마다 따로 배치로 오므로, 채점에 필요한 span(invoke_agent, 불러야 하는
+# 도구의 execute_tool)이 다 올 때까지 다시 읽고, 그 뒤 SETTLE_S만큼 한 번 더 기다려 늦게 온 span(부르면 안 되는 도구)까지 본다.
+def read_spans(urls, trace_id, tool=None):
     deadline = time.monotonic() + TRACE_WAIT_S
-    while True:
+
+    def read():
         status, _, body = call_json("GET", f"{urls['otel-collector']}/v1/traces/{trace_id}")
-        spans = body["spans"] if status == 200 else []
-        if spans_named(spans, "invoke_agent") or time.monotonic() > deadline:
-            return spans
+        return body["spans"] if status == 200 else []
+
+    def ready(spans):
+        tools = [s["attributes"].get("gen_ai.tool.name") for s in spans_named(spans, "execute_tool")]
+        return spans_named(spans, "invoke_agent") and (tool is None or tool in tools)
+
+    while not ready(spans := read()) and time.monotonic() < deadline:
         time.sleep(0.1)
+    time.sleep(SETTLE_S)
+    return read()
 
 
 # 과제 하나를 한 번 시행한다: 정문 API로 부르고, 그 trace를 읽어 채점한다. (실패 분류 또는 None, trace id)
@@ -103,7 +112,7 @@ def trial(urls, agent, case, token):
             break
         time.sleep(float(headers["Retry-After"]))
     trace_id = trace.split("-")[1]
-    return grade(case, status, out, read_spans(urls, trace_id)), trace_id
+    return grade(case, status, out, read_spans(urls, trace_id, case["expect"].get("tool"))), trace_id
 
 
 # dataset 전체를 k번씩 시행해 보고서를 만든다: {"evaluation": 평가 결과(계약), "cases": [...], "failures": {분류: 과제 수}}.
