@@ -16,7 +16,7 @@ import run  # noqa: E402
 # 관통 시나리오의 단계 순서. 섹션 K1~K9가 하나씩 채운다(Gateway 단계는 S0~S6b로 이미 있다).
 STEPS = ["register", "token", "invoke", "run", "gateway", "tool", "guard", "trace", "evaluate", "tune"]
 # 지금까지 만든 단계. 섹션이 끝날 때마다 하나씩 늘어난다.
-BUILT = {"register", "token", "invoke", "run", "gateway", "tool", "guard", "trace"}
+BUILT = {"register", "token", "invoke", "run", "gateway", "tool", "guard", "trace", "evaluate"}
 # OWASP Top 10 for Agentic Applications 2026의 위험 번호
 OWASP_IDS = {f"ASI{n:02d}" for n in range(1, 11)}
 
@@ -374,6 +374,50 @@ class SkeletonRunTests(unittest.TestCase):
                 for server in servers:
                     server.shutdown()
                     server.server_close()
+            with self.subTest(label):
+                self.assertFalse(passed)
+
+    # evaluate 단계는 계약 모양이 아닌 평가 결과, 분류 없는 실패, 맞지 않는 점수, 저장되지 않은 결과를 통과시키지 않는다.
+    # 평가 실행(evaluate.evaluate)을 고장 낸 보고서로 바꾸고, Registry 자리에는 저장을 흉내 내는 가짜 서버를 둔다.
+    def test_evaluate_check_catches_each_broken_evaluation(self):
+        import threading
+        from common import JsonHandler, serve
+        from evaluation import evaluate
+        import skeleton
+        record = {"evaluationId": "eval-1", "datasetVersion": "0.1.0", "agentVersion": "1.0.0",
+                  "manifestDigest": "sha256:" + "a" * 64, "policyVersion": "0.1.0", "metric": "task-success",
+                  "score": 0.4, "threshold": 0.8, "passed": False, "traceId": "b" * 32}
+        cases = [{"id": f"c{i}", "passed": i < 2, "failures": [] if i < 2 else ["missing-field:x"], "traceIds": ["b" * 32]}
+                 for i in range(5)]
+        good = {"evaluation": record, "cases": cases, "failures": {"missing-field:x": 3}}
+        broken = {"record off contract": ({**good, "evaluation": {k: v for k, v in record.items() if k != "traceId"}}, True),
+                  "failure without class": ({**good, "cases": [{**c, "failures": []} for c in cases]}, True),
+                  "score does not add up": ({**good, "evaluation": {**record, "score": 1.0}}, True),
+                  "case not graded": ({**good, "cases": cases[:4]}, True),
+                  "not stored": (good, False)}
+        for label, (report, keeps) in broken.items():
+            stored = []
+
+            class FakeRegistry(JsonHandler):
+                # 저장은 201로 답하되, keeps가 거짓이면 실제로는 남기지 않는다
+                def do_POST(self):
+                    body = self.read_json()
+                    if keeps:
+                        stored.append(body)
+                    self.send_json(201, body)
+
+                def do_GET(self):
+                    self.send_json(200, stored)
+
+            server = serve(FakeRegistry, 0)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                stack = type("FakeStack", (), {"urls": {"agent-registry": f"http://127.0.0.1:{server.server_address[1]}"}})
+                with mock.patch.object(evaluate, "evaluate", return_value=report):
+                    passed, _ = skeleton.check_evaluate(stack, {"id": "evaluate"})
+            finally:
+                server.shutdown()
+                server.server_close()
             with self.subTest(label):
                 self.assertFalse(passed)
 
