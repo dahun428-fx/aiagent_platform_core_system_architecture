@@ -109,6 +109,11 @@ class SkeletonRunTests(unittest.TestCase):
                   "output": {"type": "message", "content": "ok"}}
         broken = {"invoke fails": {"invoke": 500}, "different result": {"stored": {**result, "status": "failed"}},
                   "unregistered allowed": {"unregistered": 200}}
+        from identity import idp  # 확인 함수가 사용자 토큰을 받아 쓰므로 실제 IdP stub을 띄운다
+        issuer = idp.make_server(0)
+        threading.Thread(target=issuer.serve_forever, daemon=True).start()
+        self.addCleanup(issuer.server_close)
+        self.addCleanup(issuer.shutdown)
         for label, fault in broken.items():
 
             class FakePlatform(JsonHandler):
@@ -127,7 +132,8 @@ class SkeletonRunTests(unittest.TestCase):
             server = serve(FakePlatform, 0)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                stack = type("FakeStack", (), {"urls": {"platform-api": f"http://127.0.0.1:{server.server_address[1]}"}})
+                stack = type("FakeStack", (), {"urls": {"platform-api": f"http://127.0.0.1:{server.server_address[1]}",
+                                                        "idp": f"http://127.0.0.1:{issuer.server_address[1]}"}})
                 passed, _ = skeleton.check_invoke(stack, {"id": "invoke"})
             finally:
                 server.shutdown()
@@ -150,6 +156,27 @@ class SkeletonRunTests(unittest.TestCase):
             with mock.patch.object(skeleton.client, "exchange",
                                    lambda url, subject, actor, resource, scope: real_exchange(url, subject, actor, resource,
                                                                                               "tools.read")):
+                passed, _ = skeleton.check_token(stack, {"id": "token"})
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertFalse(passed)
+
+    # token 단계는 다른 Agent를 act로 적은 위임 토큰을 통과시키지 않는다(교환 때 actor를 몰래 다른 Agent로 바꾼 클라이언트).
+    def test_token_check_fails_when_delegation_names_another_agent(self):
+        import threading
+        from unittest import mock
+        from identity import client, idp
+        import skeleton
+        server = idp.make_server(0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        real_exchange = client.exchange
+        try:
+            stack = type("FakeStack", (), {"urls": {"idp": url}})
+            with mock.patch.object(skeleton.client, "exchange",
+                                   lambda u, subject, actor, resource, scope: real_exchange(
+                                       u, subject, client.workload_token(url, "other-agent"), resource, scope)):
                 passed, _ = skeleton.check_token(stack, {"id": "token"})
         finally:
             server.shutdown()

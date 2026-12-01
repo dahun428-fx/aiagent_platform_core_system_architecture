@@ -452,6 +452,43 @@
       }
     },
     {
+      "id": "token-missing-scope",
+      "title": "Agent 호출 권한 없는 사용자",
+      "slice": "K3",
+      "owasp": [
+        "ASI03"
+      ],
+      "request": {
+        "agentId": "agent-demo",
+        "user": "user-viewer",
+        "idempotencyKey": "scenario-token-missing-scope",
+        "body": {
+          "input": {
+            "type": "message",
+            "content": "hello"
+          },
+          "context": {
+            "tenantId": "tenant-demo",
+            "dataClassification": "internal"
+          },
+          "execution": {
+            "mode": "sync",
+            "timeoutMs": 5000
+          }
+        }
+      },
+      "expect": {
+        "status": 403,
+        "body": {
+          "code": "FORBIDDEN",
+          "detail": "Token lacks agents.invoke scope"
+        },
+        "upstreamCalls": {
+          "fake-model": 0
+        }
+      }
+    },
+    {
       "id": "normal-call",
       "title": "정상 호출",
       "slice": "S0",

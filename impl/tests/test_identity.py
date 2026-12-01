@@ -122,12 +122,61 @@ class IdentityTests(unittest.TestCase):
                                        "actor_token_type": client.ACCESS_TOKEN_TYPE, "resource": TOOL, "scope": "tools.read"},
                                       "invalid_grant")
 
+    # RFC 9068 access token이 아닌 JWT(헤더 typ가 at+jwt가 아님)는 같은 키로 서명됐어도 subject로 받지 않는다.
+    def test_exchange_rejects_non_access_token_subject(self):
+        import time
+        issuer = self.server.RequestHandlerClass.issuer
+        now = int(time.time())
+        id_like = jwt.encode({"iss": self.url, "sub": "user-demo", "aud": PLATFORM_AUDIENCE, "client_id": "x", "iat": now,
+                              "exp": now + 60, "jti": "j", "scope": "tools.read", "tenant_id": "tenant-demo"},
+                             issuer.key, algorithm="RS256", headers={"typ": "JWT", "kid": issuer.kid})
+        _, workload = self.tokens()
+        self.assertOAuthError({"grant_type": client.TOKEN_EXCHANGE, "subject_token": id_like, "actor_token": workload,
+                               "subject_token_type": client.ACCESS_TOKEN_TYPE, "actor_token_type": client.ACCESS_TOKEN_TYPE,
+                               "resource": TOOL, "scope": "tools.read"}, "invalid_grant")
+
     # 대상 도구(resource)가 없으면 어디에 쓸 토큰인지 정할 수 없으므로 거부한다(RFC 8707 invalid_target).
     def test_exchange_requires_resource(self):
         user, workload = self.tokens()
         self.assertOAuthError({"grant_type": client.TOKEN_EXCHANGE, "subject_token": user, "actor_token": workload,
                                "subject_token_type": client.ACCESS_TOKEN_TYPE, "actor_token_type": client.ACCESS_TOKEN_TYPE,
                                "scope": "tools.read"}, "invalid_target")
+
+
+class PlatformTokenVerificationTests(unittest.TestCase):
+    """정문 API의 토큰 검증(platform_api.verify_token)만 따로 본다. 테스트가 만든 키로 서명하므로 IdP가 필요 없다."""
+
+    @classmethod
+    def setUpClass(cls):
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        cls.key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        cls.jwks = type("Jwks", (), {"get_signing_key_from_jwt": lambda _self, token: cls.key.public_key()})()
+
+    # 테스트 키로 서명한 토큰. typ와 클레임을 바꿔 가며 쓴다.
+    def token(self, typ="at+jwt", **claims):
+        import time
+        now = int(time.time())
+        payload = {"iss": "http://idp", "sub": "user-demo", "aud": PLATFORM_AUDIENCE, "client_id": "app", "iat": now,
+                   "exp": now + 60, "jti": "j", **claims}
+        return jwt.encode(payload, self.key, algorithm="RS256", headers={"typ": typ})
+
+    # 서명·클레임이 맞아도 RFC 9068 access token(typ at+jwt)이 아니면 401.
+    def test_non_access_token_is_rejected(self):
+        import platform_api
+        from common import load_ref
+        self.assertEqual(platform_api.verify_token(self.jwks, "http://idp", "Bearer " + self.token())["sub"], "user-demo")
+        with self.assertRaises(load_ref().Fault) as caught:
+            platform_api.verify_token(self.jwks, "http://idp", "Bearer " + self.token(typ="JWT"))
+        self.assertEqual(caught.exception.status, 401)
+
+    # IdP의 JWKS를 받을 수 없으면 토큰이 맞는지 알 수 없으므로 401이 아니라 503.
+    def test_unreachable_jwks_is_503(self):
+        import platform_api
+        from common import load_ref
+        with self.assertRaises(load_ref().Fault) as caught:
+            platform_api.verify_token(jwt.PyJWKClient("http://127.0.0.1:9/.well-known/jwks.json", timeout=1), "http://idp",
+                                      "Bearer " + self.token())
+        self.assertEqual((caught.exception.status, caught.exception.code), (503, "UPSTREAM_UNAVAILABLE"))
 
 
 if __name__ == "__main__":

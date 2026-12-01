@@ -1,4 +1,4 @@
-"""로컬 스택을 별도 프로세스로 띄운다: Agent Factory Registry, 가짜 모델·가짜 도구 → Agent Gateway 모델 경로·도구 경로 → Platform APIs.
+"""로컬 스택을 별도 프로세스로 띄운다: Agent Factory Registry, IdP stub, 가짜 모델·가짜 도구 → Agent Gateway 모델 경로·도구 경로 → Platform APIs.
 
 각 서비스는 127.0.0.1의 빈 포트에 바인딩하고, 표준 출력 첫 줄에 그 포트를 출력한다.
 내부 구간 서명 키는 실행마다 새로 만들어 환경 변수로 넘긴다. 파일이나 저장소에는 남지 않는다.
@@ -135,6 +135,7 @@ class Stack:
                 self.database = TempPostgres()
                 self.database_url = self.database.url
             registry = self._start("agent-registry", "factory/registry.py")
+            idp = self._start("idp", "identity/idp.py")
             # Gateway 시나리오가 부르는 Agent(agent-demo, my-tool-agent)는 미리 등록한다. 관통 시나리오의
             # invoice-summary는 등록하지 않는다(make skeleton의 등록 단계가 등록한다). 이미 있으면(외부 DB) 409라 괜찮다.
             for card in sorted((HERE / "factory" / "seed").glob("*.card.json")):
@@ -148,7 +149,7 @@ class Stack:
             # 같은 DB를 쓰는 두 번째 도구 경로 worker. 동시 실행 시나리오가 두 worker에 요청을 나눠 보낸다.
             self._start("tool-route-2", "gateway/tool_route.py", "--upstream", tool)
             self._start("platform-api", "platform_api.py", "--gateway", model_route, "--tools", tool_route,
-                        "--registry", registry)
+                        "--registry", registry, "--idp", idp)
         except Exception:
             self.close()
             raise

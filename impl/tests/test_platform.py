@@ -59,8 +59,12 @@ class PlatformApiTests(unittest.TestCase):
     def test_lookups_require_authentication(self):
         for path in ("/v1/agents/agent-demo", "/v1/agents/agent-demo/invocations/inv-none"):
             with self.subTest(path):
-                status, _, problem = call_json("GET", self.api + path)
+                status, headers, problem = call_json("GET", self.api + path)
                 self.assertEqual((status, problem["code"]), (401, "UNAUTHENTICATED"))
+                self.assertEqual({k.lower(): v for k, v in headers.items()}.get("www-authenticate"), "Bearer")
+        # 토큰을 냈는데 틀리면 RFC 6750의 error="invalid_token"을 알려 준다.
+        _, headers, _ = call_json("GET", self.api + "/v1/agents/agent-demo", headers={"Authorization": "Bearer not-a-jwt"})
+        self.assertEqual({k.lower(): v for k, v in headers.items()}.get("www-authenticate"), 'Bearer error="invalid_token"')
 
     # 호출도 인증부터 본다. 토큰이 없으면 등록 여부와 상관없이 401이라, 어떤 Agent가 등록됐는지 드러나지 않는다.
     def test_invoke_checks_authentication_before_registry(self):
