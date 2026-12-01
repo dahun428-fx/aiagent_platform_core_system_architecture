@@ -13,6 +13,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+import telemetry  # 같은 impl/ 폴더의 OTel 도우미
+
 ROOT = Path(__file__).resolve().parents[1]  # 저장소 루트
 KEY_ENV = "IMPL_INTERNAL_KEY"  # 내부 구간 서명에 쓰는 공유 비밀값을 담는 환경 변수 이름
 DATABASE_ENV = "IMPL_DATABASE_URL"  # 도구 경로 effect ledger가 쓰는 PostgreSQL 주소를 담는 환경 변수 이름
@@ -44,6 +46,12 @@ class JsonHandler(BaseHTTPRequestHandler):
     # 응답은 헤더와 본문을 따로 보낸다. Nagle 알고리즘이 켜져 있으면 본문이 헤더의 ACK를 기다리는데, 받는 쪽이 ACK를
     # 늦추면(delayed ACK, Windows는 최대 200ms) 응답 하나가 그만큼 늦는다. 서비스를 여러 번 거칠수록 쌓이므로 끈다(TCP_NODELAY).
     disable_nagle_algorithm = True
+
+    status_sent = None  # 마지막으로 보낸 응답 상태(span의 http.response.status_code에 쓴다)
+
+    def send_response(self, code, message=None):
+        self.status_sent = code
+        super().send_response(code, message)
 
     # 요청마다 찍히는 접속 로그를 끈다.
     def log_message(self, *_):
@@ -78,6 +86,12 @@ class Server(ThreadingHTTPServer):
 # 서버를 127.0.0.1(이 컴퓨터)에만 바인딩한다. port 0이면 OS가 빈 포트를 골라 준다.
 def serve(handler_class, port):
     return Server(("127.0.0.1", port), handler_class)
+
+
+# 두 traceparent가 같은 trace인가. W3C Trace Context에서 trace id는 호출 내내 같고, 부모 span id는 구간마다 바뀐다.
+# (헤더는 보내는 쪽 span을 가리키고, 본문의 traceparent는 처음 값 그대로다.)
+def same_trace(header, body):
+    return isinstance(header, str) and isinstance(body, str) and header.split("-")[1:2] == body.split("-")[1:2]
 
 
 # 내부 구간 서명: 요청 본문을 키 순서와 공백을 고정한 JSON(참조 구현의 canonical_digest)으로 만든 뒤 HMAC-SHA256으로 서명한다.
@@ -134,8 +148,9 @@ def send(req, timeout):
 # extra_headers는 서명 대상이 아닌 헤더(예: 도구 경로로 보내는 위임 토큰 Authorization)다.
 def post_signed(url, body, key, traceparent, idempotency_key, name, margin=ANSWER_MARGIN_S, extra_headers=None):
     fault = load_ref().Fault
-    headers = {**(extra_headers or {}), "traceparent": traceparent, "Idempotency-Key": idempotency_key,
-               SIGNATURE_HEADER: sign(key, body)}
+    # traceparent 헤더는 지금 span(있으면)을 가리킨다. 받는 쪽 span이 이 span의 자식이 된다. 본문의 traceparent는 그대로다.
+    headers = {**(extra_headers or {}), "traceparent": telemetry.outgoing_traceparent(traceparent),
+               "Idempotency-Key": idempotency_key, SIGNATURE_HEADER: sign(key, body)}
     deadline = getattr(current, "deadline", None)
     left = None if deadline is None else deadline - time.monotonic()
     if left is not None and left * 1000 < 1:
@@ -180,7 +195,8 @@ def guard_check(guard_url, point, text, identity, traceparent, **fields):
     given = {"point": point, "text": text, "tenantId": identity["tenantId"], "agentId": identity["agentId"],
              "traceparent": traceparent, **fields}
     try:
-        status, _, out = call_json("POST", guard_url.rstrip("/") + GUARD_DECISION, {"input": given}, timeout=GUARD_TIMEOUT_S)
+        status, _, out = call_json("POST", guard_url.rstrip("/") + GUARD_DECISION, {"input": given},
+                                   {"traceparent": telemetry.outgoing_traceparent(traceparent)}, timeout=GUARD_TIMEOUT_S)
         allow = out["result"]["allow"] if status == 200 else None
     except (ConnectionError, TimeoutError, ValueError, KeyError, TypeError):
         allow = None

@@ -46,7 +46,7 @@ upstream 실패는 시간 초과 504, 연결 실패 503 `UPSTREAM_UNAVAILABLE`, 
 
 ## 스켈레톤 지도 (K0)
 
-[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent 등록(K1), 토큰 발급(K3), Agent 호출(K2), 실행(K4), Agent Gateway(S0~S6b), 도구 호출(K5), 검사(K6) 단계가 초록이고, 나머지 3단계는 섹션 K7~K9에서 하나씩 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
+[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent 등록(K1), 토큰 발급(K3), Agent 호출(K2), 실행(K4), Agent Gateway(S0~S6b), 도구 호출(K5), 검사(K6), 추적(K7) 단계가 초록이고, 나머지 2단계는 섹션 K8~K9에서 하나씩 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
 
 서비스끼리 주고받는 형식은 표준을 따른다. 따르는 표준과 버전은 [STANDARDS.md](STANDARDS.md)에 고정한다. 거부·장애 시나리오에는 막는 위험의 OWASP Agentic Top 10 번호(`owasp`)를 붙이고, `make scenarios` 표와 `make demo` 화면에 함께 보인다.
 
@@ -85,6 +85,26 @@ PostgreSQL 표 `agent_cards`에 (이름, 버전)마다 한 줄이다. 새 버전
 이 서버는 OAuth resource server다. 토큰은 IdP의 JWKS로 검증하고, 대상(`aud`)이 이 서버의 엔드포인트 URL이고 대신 일하는 Agent(`act`)가 적힌 위임 토큰만 받는다. 정문 API용 사용자 토큰을 그대로 내면 대상이 달라 401이다(token passthrough 금지). 토큰이 없으면 401과 `WWW-Authenticate`의 `resource_metadata`, `tools.read`가 없으면 403 `insufficient_scope`다. RFC 9728 Protected Resource Metadata는 `/.well-known/oauth-protected-resource/mcp`에 있다.
 
 흐름은 이렇다. 정문 API는 검증한 사용자 토큰을 Runtime 실행 요청에 함께 보낸다(서명한 내부 구간). Agent(`invoice-summary`)가 청구서 번호로 `invoice-lookup`을 부르면, Runtime이 그 사용자 토큰(subject)과 Agent의 workload 토큰(actor)으로 RFC 8693 토큰 교환을 해서 대상이 그 MCP 서버 하나이고 scope가 `tools.read`인 60초짜리 위임 토큰을 받는다. 이 토큰을 도구 경로에 `Authorization`으로 보내고, 도구 경로는 승인·멱등성·감사를 거친 뒤 공식 SDK 클라이언트로 MCP 서버의 `tools/call`을 부른다. 도구 경로는 위임 토큰이 없으면 MCP 서버를 부르지 않고 403, MCP 서버가 거부해도 403이다. MCP 서버의 `/_audit`에는 호출마다 사용자(`sub`), Agent(`act`), tenant, scope, 라우팅 헤더가 남는다.
+
+## Agent Observability (K7)
+
+서비스마다 공식 OpenTelemetry Python SDK(1.45.2)로 span을 만들어 OTLP/HTTP로 로컬 수집기(`impl/observability/collector.py`)에 보낸다. 수집기는 OTel Collector의 OTLP 수신기와 같은 `POST /v1/traces`(protobuf)로 받고, `GET /v1/traces/<traceId>`로 그 trace의 span을 시작 시각 순으로 돌려준다. 설정은 `impl/telemetry.py` 한 곳이고, `stack.py`가 수집기를 맨 먼저 띄운 뒤 환경 변수 `IMPL_OTLP_ENDPOINT`로 다른 서비스에 주소를 넘긴다. span은 배치(0.1초)로 보내서 응답 시간에 더해지지 않는다.
+
+호출 하나가 trace 하나다. 서비스마다 받은 `traceparent` 헤더를 부모로 span을 열고, 다음 서비스를 부를 때는 지금 span을 `traceparent` 헤더로 넘긴다(W3C Trace Context). 본문의 `traceparent`(계약 필드, 감사 기록·Task에 남는 값)는 처음 값 그대로라서, 모델·도구 경로의 "헤더와 본문의 trace 다름" 검사는 trace id만 비교한다.
+
+```
+POST /v1/agents/{agentId}/invocations        platform-api  (부모: 앱이 보낸 span)
+└ invoke_agent invoice-summary               agent-runtime  gen_ai.operation.name=invoke_agent, gen_ai.agent.name
+  ├ execute_tool invoice-lookup              tool-route     gen_ai.operation.name=execute_tool, gen_ai.tool.name
+  │ ├ MCP send tools/call invoice-lookup     tool-route     (MCP SDK 클라이언트)
+  │ │ └ tools/call invoice-lookup            invoice-mcp    (MCP SDK 서버, trace context는 요청 _meta로)
+  │ └ guardrail tool                         guardrails     guardrail.allow, guardrail.rules
+  ├ chat stub                                model-route    gen_ai.operation.name=chat, gen_ai.provider.name, gen_ai.usage.*
+  │ └ guardrail model                        guardrails
+  └ guardrail runtime                        guardrails
+```
+
+이름과 속성은 OpenTelemetry GenAI 시맨틱 규약(시맨틱 규약 1.44.0, `opentelemetry-semantic-conventions` 0.66b2의 `gen_ai_attributes` 상수)을 따른다. 막힌 호출은 해당 span의 상태가 ERROR이고 `error.type`에 오류 코드가 남는다. 프롬프트·출력 같은 내용은 span에 넣지 않는다.
 
 ## Guardrails (K6)
 
@@ -167,6 +187,8 @@ make skeleton                  # 관통 시나리오 10단계가 어디까지 �
 - circuit 기준(연속 3번, 1초)과 한도(1초 5번)는 코드 상수다. 운영 값은 upstream·tenant별 설정으로 받는다(TBD).
 - timeout은 소켓 동작(연결, 읽기 한 번)마다 걸린다. 조금씩 흘려 보내는 upstream은 deadline을 넘길 수 있다. 실제 upstream을 붙일 때 전체 시간 상한을 둔다.
 - Platform APIs는 토큰을 검증한 뒤 정책 확인을 참조 구현 Platform에 넘기는데, 참조 구현은 토큰의 사용자 대신 예제 identity로 실행한다. 정책 결정(allowedScopes·allowedResources)을 Guardrails 검사 서비스 같은 정책 서비스로 옮길 때 토큰의 신원을 넘긴다(K6은 내용 검사만 옮겼다).
+- trace 수집기는 span을 메모리에만 두고 지우지 않는다. 실제는 OTel Collector가 Jaeger·Langfuse 같은 저장소로 내보낸다. Registry·IdP·가짜 upstream은 span을 만들지 않는다.
+- GenAI 시맨틱 규약은 아직 Development 단계라 이름이 바뀔 수 있다. 버전을 올리면 STANDARDS.md와 테스트를 함께 바꾼다.
 - Guardrails의 RAG 지점은 결정 API와 규칙만 있다. 검색(retrieval) 경로가 생기면 검색한 문서를 모델에 넣기 전에 같은 API로 묻는다.
 - Guardrails 규칙은 정규식이다. 말을 바꾼 prompt injection은 통과한다. 모델 기반 분류기(예: LlamaFirewall, NeMo Guardrails)는 같은 결정 API 뒤에 붙인다.
 - 모델 지점은 프롬프트만, Runtime 지점은 최종 출력의 `content`만 본다. 모델 응답 자체와 구조화된 출력의 다른 필드는 아직 검사하지 않는다.

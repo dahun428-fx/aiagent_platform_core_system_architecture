@@ -38,6 +38,8 @@ from google.protobuf.json_format import ParseDict  # noqa: E402
 from psycopg.types.json import Jsonb  # noqa: E402
 
 from identity import client  # noqa: E402
+import telemetry  # noqa: E402
+from telemetry import GEN_AI, SpanKind  # noqa: E402
 from common import (DATABASE_ENV, KEY_ENV, SIGNATURE_HEADER, TIMEOUT_HEADER, JsonHandler, agent_dirs, current,  # noqa: E402
                     guard_check, keep_retry_after, load_ref, post_signed, serve, sign)
 
@@ -45,6 +47,7 @@ ref = load_ref()
 TASK_PATH = re.compile(r"/v1/tasks/(inv-[0-9a-f]{32})")
 # 모델 경로가 돌려준 upstream 실패 상태와 오류 코드(계약 0.2.0, ADR-038)
 UPSTREAM_FAULTS = {429: "RATE_LIMITED", 502: "UPSTREAM_ERROR", 503: "UPSTREAM_UNAVAILABLE", 504: "UPSTREAM_TIMEOUT"}
+PROVIDER = "agent-platform"  # invoke_agent span의 gen_ai.provider.name: Agent를 실행하는 쪽(이 플랫폼)
 GUARD_BLOCKED = "Blocked by guardrail: "  # Guardrails 집행 지점이 막았을 때 detail의 앞부분(뒤에 규칙 이름)
 
 
@@ -275,11 +278,17 @@ def make_server(gateway_url, tools_url, key, database_url, port=0, idp_url=None,
                 task = TaskRecord(store, envelope)
                 task.move("TASK_STATE_SUBMITTED")
                 task.move("TASK_STATE_WORKING")
+                # Agent 실행 하나 = OTel span invoke_agent {Agent}(GenAI 규약). 부모는 정문 API가 보낸 traceparent 헤더(정문 span).
+                # 안에서 부르는 모델·도구 경로, Guardrails가 이 span의 자식이 된다.
+                attributes = {GEN_AI.GEN_AI_OPERATION_NAME: "invoke_agent", GEN_AI.GEN_AI_PROVIDER_NAME: PROVIDER,
+                              GEN_AI.GEN_AI_AGENT_NAME: envelope["agentId"], GEN_AI.GEN_AI_AGENT_VERSION: envelope["agentVersion"]}
                 try:
-                    result = runtime.execute(envelope, agent, body["requestKey"])
-                    # Guardrails Runtime 집행 지점: 최종 출력을 앱에 내보내기 전에 검사한다. 거부면 Task는 FAILED, 앱에는 403.
-                    guard_check(guard_url, "runtime", result["output"].get("content", ""), envelope["identity"],
-                                envelope["traceparent"])
+                    with telemetry.span("invoke_agent " + envelope["agentId"],
+                                        self.headers.get("traceparent") or envelope["traceparent"], SpanKind.INTERNAL, attributes):
+                        result = runtime.execute(envelope, agent, body["requestKey"])
+                        # Guardrails Runtime 집행 지점: 최종 출력을 앱에 내보내기 전에 검사한다. 거부면 Task는 FAILED, 앱에는 403.
+                        guard_check(guard_url, "runtime", result["output"].get("content", ""), envelope["identity"],
+                                    envelope["traceparent"])
                 except ref.Fault as exc:
                     task.move("TASK_STATE_FAILED", error={"status": exc.status, "code": exc.code})
                     raise
@@ -301,6 +310,7 @@ def make_server(gateway_url, tools_url, key, database_url, port=0, idp_url=None,
 
 # 단독 실행: 첫 줄에 포트 번호를 출력한다. stack.py가 이 줄을 읽어 주소를 안다.
 if __name__ == "__main__":
+    telemetry.setup("agent-runtime")  # IMPL_OTLP_ENDPOINT가 있으면 span을 로컬 수집기로 보낸다
     parser = argparse.ArgumentParser()
     parser.add_argument("--gateway", required=True)
     parser.add_argument("--tools", required=True)

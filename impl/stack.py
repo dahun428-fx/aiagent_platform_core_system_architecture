@@ -1,4 +1,4 @@
-"""로컬 스택을 별도 프로세스로 띄운다: Agent Factory Registry, IdP stub, 청구서 조회 MCP 서버, Guardrails 검사 서비스, 가짜 모델·가짜 도구 → Agent Gateway 모델 경로·도구 경로 → Agent Runtime → Platform APIs.
+"""로컬 스택을 별도 프로세스로 띄운다: OTel 수집기, Agent Factory Registry, IdP stub, 청구서 조회 MCP 서버, Guardrails 검사 서비스, 가짜 모델·가짜 도구 → Agent Gateway 모델 경로·도구 경로 → Agent Runtime → Platform APIs.
 
 각 서비스는 127.0.0.1의 빈 포트에 바인딩하고, 표준 출력 첫 줄에 그 포트를 출력한다.
 내부 구간 서명 키는 실행마다 새로 만들어 환경 변수로 넘긴다. 파일이나 저장소에는 남지 않는다.
@@ -23,6 +23,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from common import DATABASE_ENV, KEY_ENV, call_json  # noqa: E402
+from telemetry import OTLP_ENV  # noqa: E402
 
 
 # PostgreSQL 실행 파일(initdb, pg_ctl)이 있는 폴더를 찾는다. PATH → PGBIN(GitHub Windows 러너) → 흔한 설치 위치 순서.
@@ -101,7 +102,8 @@ class Stack:
     def _start(self, name, script, *args):
         # stderr는 파이프가 아닌 파일로 보낸다: 아무도 읽지 않는 파이프는 traceback이 약 64KB 쌓이면 가득 차서 서비스가 멈춘다.
         err = tempfile.TemporaryFile("w+", encoding="utf-8")
-        env = {**os.environ, KEY_ENV: self.internal_key, DATABASE_ENV: self.database_url or ""}
+        env = {**os.environ, KEY_ENV: self.internal_key, DATABASE_ENV: self.database_url or "",
+               OTLP_ENV: self.urls.get("otel-collector", "")}  # 수집기를 먼저 띄우므로 나머지 서비스는 span을 그리로 보낸다
         proc = subprocess.Popen([sys.executable, str(HERE / script), *args], stdout=subprocess.PIPE,
                                 stderr=err, text=True, encoding="utf-8", env=env)
         proc.err = err
@@ -134,6 +136,7 @@ class Stack:
             if not self.database_url:
                 self.database = TempPostgres()
                 self.database_url = self.database.url
+            self._start("otel-collector", "observability/collector.py")
             registry = self._start("agent-registry", "factory/registry.py")
             idp = self._start("idp", "identity/idp.py")
             mcp = self._start("invoice-mcp", "tools/invoice_mcp.py", "--idp", idp) + "/mcp"
@@ -149,7 +152,8 @@ class Stack:
             model_route = self._start("model-route", "gateway/model_route.py", "--upstream", model, "--guard", guard)
             tool_route = self._start("tool-route", "gateway/tool_route.py", "--upstream", tool, "--mcp", mcp, "--guard", guard)
             # 같은 DB를 쓰는 두 번째 도구 경로 worker. 동시 실행 시나리오가 두 worker에 요청을 나눠 보낸다.
-            self._start("tool-route-2", "gateway/tool_route.py", "--upstream", tool, "--mcp", mcp, "--guard", guard)
+            self._start("tool-route-2", "gateway/tool_route.py", "--upstream", tool, "--mcp", mcp, "--guard", guard,
+                        "--name", "tool-route-2")
             runtime = self._start("agent-runtime", "runtime/runtime.py", "--gateway", model_route, "--tools", tool_route,
                                   "--idp", idp, "--mcp", mcp, "--guard", guard)
             self._start("platform-api", "platform_api.py", "--runtime", runtime, "--registry", registry, "--idp", idp)

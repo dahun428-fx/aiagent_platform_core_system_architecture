@@ -38,7 +38,9 @@ from mcp import Client  # noqa: E402
 from mcp.client.streamable_http import streamable_http_client  # noqa: E402
 
 from common import (DATABASE_ENV, KEY_ENV, SIGNATURE_HEADER, TIMEOUT_HEADER, JsonHandler, ResponseLost,  # noqa: E402
-                    call_json, guard_check, load_ref, serve, sign)
+                    call_json, guard_check, load_ref, same_trace, serve, sign)
+import telemetry  # noqa: E402
+from telemetry import GEN_AI, SpanKind  # noqa: E402
 from ledger import EffectLedger  # noqa: E402
 from model_route import UPSTREAM_TIMEOUT_S, upstream_budget  # noqa: E402
 
@@ -161,7 +163,15 @@ class ToolRoute:
 
     # 도구 호출 한 번: 서명 → 입력 검사 → 도구 승인 → 권한 → 쓰기 승인 → 멱등성(ledger) → 자격증명 → upstream 실행 → 결과 저장.
     # 결과가 None이면 같은 키 요청이 아직 실행 중이라는 뜻이다(HTTP 202).
+    # 도구 호출 한 번을 OTel span(GenAI 규약 execute_tool {도구})으로 감싼다. 부모는 헤더의 traceparent(Runtime의 invoke_agent span).
+    # MCP 도구면 SDK 클라이언트가 이 span 아래에 자기 span을 만들고, trace context를 요청 _meta에 실어 MCP 서버 span까지 잇는다.
     def invoke(self, body, header_key, traceparent, signature, timeout_header=None, authorization=None):
+        tool_id = body.get("toolId") if isinstance(body, dict) else None
+        with telemetry.span(f"execute_tool {tool_id}", traceparent, SpanKind.INTERNAL,
+                            {GEN_AI.GEN_AI_OPERATION_NAME: "execute_tool", GEN_AI.GEN_AI_TOOL_NAME: str(tool_id)}):
+            return self.handle(body, header_key, traceparent, signature, timeout_header, authorization)
+
+    def handle(self, body, header_key, traceparent, signature, timeout_header=None, authorization=None):
         # 0) 서명 확인. 없거나 틀리면 본문의 identity·policy를 믿을 수 없으므로 아무것도 하지 않고 403.
         if not signature or not hmac.compare_digest(signature, sign(self.key, body)):
             raise ref.Fault(403, "FORBIDDEN", "Internal signature missing or invalid")
@@ -169,7 +179,7 @@ class ToolRoute:
         ref.validate("tool-invoke", body)
         if header_key is not None and header_key != body["idempotencyKey"]:
             raise ref.Fault(422, "VALIDATION_ERROR", "Idempotency-Key header and body differ")
-        if traceparent is not None and traceparent != body["traceparent"]:
+        if traceparent is not None and not same_trace(traceparent, body["traceparent"]):
             raise ref.Fault(422, "VALIDATION_ERROR", "traceparent header and body differ")
         budget = upstream_budget(timeout_header)
         identity, policy, trace = body["identity"], body["policy"], body["traceparent"]
@@ -325,11 +335,13 @@ def make_server(upstream, key, database_url, port=0, mcp_url=None, guard_url=Non
 # 단독 실행: 첫 줄에 포트 번호를 출력한다. stack.py가 이 줄을 읽어 주소를 안다.
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--name", default="tool-route", help="span의 service.name(worker마다 다르게)")
     parser.add_argument("--upstream", required=True)
     parser.add_argument("--mcp", help="MCP 도구를 둔 MCP 서버의 엔드포인트")
     parser.add_argument("--guard", help="Guardrails 공통 검사 서비스")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
+    telemetry.setup(args.name)  # IMPL_OTLP_ENDPOINT가 있으면 span을 로컬 수집기로 보낸다
     # 서명 키와 DB 주소가 없으면 안전하게 동작할 수 없으므로 아예 뜨지 않는다.
     for name in (KEY_ENV, DATABASE_ENV):
         if not os.environ.get(name):

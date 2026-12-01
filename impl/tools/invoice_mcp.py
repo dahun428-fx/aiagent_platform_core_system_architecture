@@ -34,6 +34,7 @@ from mcp.server.mcpserver import MCPServer
 from starlette.responses import JSONResponse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import telemetry  # noqa: E402  MCP SDK가 tools/call마다 span을 만든다. 여기서는 내보낼 곳(수집기)만 정한다
 
 SCOPE = "tools.read"  # 이 도구를 부르는 데 필요한 scope
 INVOICE_ID = re.compile(r"INV-\d{4}-\d{3}")
@@ -152,6 +153,7 @@ def start(idp_url, port=0):
 
 # 단독 실행: 첫 줄에 포트 번호를 출력한다. stack.py가 이 줄을 읽어 주소를 안다.
 if __name__ == "__main__":
+    telemetry.setup("invoice-mcp")  # IMPL_OTLP_ENDPOINT가 있으면 span을 로컬 수집기로 보낸다
     parser = argparse.ArgumentParser()
     parser.add_argument("--idp", required=True)
     parser.add_argument("--port", type=int, default=0)
