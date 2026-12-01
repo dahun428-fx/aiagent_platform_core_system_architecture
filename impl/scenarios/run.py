@@ -194,11 +194,8 @@ def run_scenario(stack, scenario):
             allowed = sorted(step["expect"]["statusesIn"])
             checks.append((prefix + "statuses", allowed, allowed if set(statuses) <= set(allowed) else sorted(set(statuses))))
         else:
-            for _ in range(step.get("repeat", 1)):
-                trace = new_traceparent()
-                started = time.monotonic()
-                status, resp_headers, body = send(stack, step_req, trace, nonce)
-                elapsed_ms = round((time.monotonic() - started) * 1000)
+            trace, (status, resp_headers, body), elapsed_ms = send_repeated(send, stack, step_req, nonce,
+                                                                            step.get("repeat", 1), step.get("burst", False))
         audit = {}
         step_checks = check_response(stack, step["expect"], status, resp_headers, body, trace.split("-")[1], elapsed_ms, audit)
         checks += [(prefix + name, e, a) for name, e, a in step_checks]
@@ -219,6 +216,21 @@ def send_quietly(send, stack, req, trace, nonce):
 
 # 같은 요청 n개를 스레드 n개로 동시에 보낸다. workers가 있으면 i번째 요청은 workers[i % len] 로 간다.
 # (그중 200 하나의 trace, (상태, 헤더, 본문), 걸린 ms, 전체 상태 코드 목록)을 돌려준다.
+# 같은 요청을 repeat번 보내고 마지막 응답을 (traceparent, 응답, 걸린 ms)로 돌려준다. burst면 앞의 repeat-1개를 한꺼번에
+# 보낸 뒤 마지막 하나를 보낸다. 짧은 시간 창(예: rate limit 1초)에 모두 닿아야 하는 시나리오가 느린 러너에서도 흔들리지 않게.
+def send_repeated(send, stack, req, nonce, repeat=1, burst=False):
+    if burst and repeat > 1:
+        with ThreadPoolExecutor(max_workers=repeat - 1) as pool:
+            list(pool.map(lambda _: send(stack, req, new_traceparent(), nonce), range(repeat - 1)))
+        repeat = 1
+    for _ in range(repeat):
+        trace = new_traceparent()
+        started = time.monotonic()
+        response = send(stack, req, trace, nonce)
+        elapsed_ms = round((time.monotonic() - started) * 1000)
+    return trace, response, elapsed_ms
+
+
 def send_concurrently(send, stack, req, nonce, count):
     workers = req.get("workers", [req.get("worker", "tool-route")])
 

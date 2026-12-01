@@ -198,7 +198,7 @@ function expectSummary(s) {
       return el("div", { class: "meta" }, `${i + 1}단계 `, how.join(" · "));
     }
     if (st.concurrent) how.push(`${st.concurrent}개를 동시에 보냄` + (s.request.workers ? ` (${s.request.workers.join(", ")}에 나눠서)` : ""));
-    else how.push(`${st.repeat || 1}번 보냄`);
+    else how.push(`${st.repeat || 1}번 보냄` + (st.burst ? " (마지막 하나 앞은 한꺼번에)" : ""));
     return el("div", { class: "meta" }, `${i + 1}단계 `, how.join(" · "), " → 기대 ", expectBits(st.expect).join(" · "));
   }));
 }
