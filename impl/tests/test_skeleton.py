@@ -15,7 +15,7 @@ import run  # noqa: E402
 # 관통 시나리오의 단계 순서. 섹션 K1~K9가 하나씩 채운다(Gateway 단계는 S0~S6b로 이미 있다).
 STEPS = ["register", "token", "invoke", "run", "gateway", "tool", "guard", "trace", "evaluate", "tune"]
 # 지금까지 만든 단계. 섹션이 끝날 때마다 하나씩 늘어난다.
-BUILT = {"register", "invoke", "gateway"}
+BUILT = {"register", "token", "invoke", "gateway"}
 # OWASP Top 10 for Agentic Applications 2026의 위험 번호
 OWASP_IDS = {f"ASI{n:02d}" for n in range(1, 11)}
 
@@ -109,6 +109,11 @@ class SkeletonRunTests(unittest.TestCase):
                   "output": {"type": "message", "content": "ok"}}
         broken = {"invoke fails": {"invoke": 500}, "different result": {"stored": {**result, "status": "failed"}},
                   "unregistered allowed": {"unregistered": 200}}
+        from identity import idp  # 확인 함수가 사용자 토큰을 받아 쓰므로 실제 IdP stub을 띄운다
+        issuer = idp.make_server(0)
+        threading.Thread(target=issuer.serve_forever, daemon=True).start()
+        self.addCleanup(issuer.server_close)
+        self.addCleanup(issuer.shutdown)
         for label, fault in broken.items():
 
             class FakePlatform(JsonHandler):
@@ -127,13 +132,56 @@ class SkeletonRunTests(unittest.TestCase):
             server = serve(FakePlatform, 0)
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                stack = type("FakeStack", (), {"urls": {"platform-api": f"http://127.0.0.1:{server.server_address[1]}"}})
+                stack = type("FakeStack", (), {"urls": {"platform-api": f"http://127.0.0.1:{server.server_address[1]}",
+                                                        "idp": f"http://127.0.0.1:{issuer.server_address[1]}"}})
                 passed, _ = skeleton.check_invoke(stack, {"id": "invoke"})
             finally:
                 server.shutdown()
                 server.server_close()
             with self.subTest(label):
                 self.assertFalse(passed)
+
+    # token 단계는 사용자 scope보다 넓은 위임을 내주는 IdP를 통과시키지 않는다.
+    # 실제 IdP stub을 띄우고, 교환 요청의 scope를 몰래 좁혀 언제나 성공하게 바꾼 클라이언트로 확인 함수만 본다.
+    def test_token_check_fails_when_wider_scope_is_granted(self):
+        import threading
+        from unittest import mock
+        from identity import client, idp
+        import skeleton
+        server = idp.make_server(0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        real_exchange = client.exchange
+        try:
+            stack = type("FakeStack", (), {"urls": {"idp": f"http://127.0.0.1:{server.server_address[1]}"}})
+            with mock.patch.object(skeleton.client, "exchange",
+                                   lambda url, subject, actor, resource, scope: real_exchange(url, subject, actor, resource,
+                                                                                              "tools.read")):
+                passed, _ = skeleton.check_token(stack, {"id": "token"})
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertFalse(passed)
+
+    # token 단계는 다른 Agent를 act로 적은 위임 토큰을 통과시키지 않는다(교환 때 actor를 몰래 다른 Agent로 바꾼 클라이언트).
+    def test_token_check_fails_when_delegation_names_another_agent(self):
+        import threading
+        from unittest import mock
+        from identity import client, idp
+        import skeleton
+        server = idp.make_server(0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        real_exchange = client.exchange
+        try:
+            stack = type("FakeStack", (), {"urls": {"idp": url}})
+            with mock.patch.object(skeleton.client, "exchange",
+                                   lambda u, subject, actor, resource, scope: real_exchange(
+                                       u, subject, client.workload_token(url, "other-agent"), resource, scope)):
+                passed, _ = skeleton.check_token(stack, {"id": "token"})
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertFalse(passed)
 
     # 확인 함수가 실패를 돌려준 단계는 빨강이다(스택은 띄우지 않고 가짜로 바꿔 빠르게 본다).
     def test_failing_check_turns_red(self):
@@ -142,6 +190,7 @@ class SkeletonRunTests(unittest.TestCase):
         import skeleton
         with mock.patch.object(skeleton, "Stack", contextlib.nullcontext), \
                 mock.patch.dict(skeleton.CHECKS, {"register": lambda stack, step: (True, "정상"),
+                                                  "token": lambda stack, step: (True, "정상"),
                                                   "invoke": lambda stack, step: (True, "정상"),
                                                   "gateway": lambda stack, step: (False, "고장")}):
             results = skeleton.run_journey()

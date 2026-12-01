@@ -18,6 +18,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 from common import SIGNATURE_HEADER, call_json, load_ref, sign  # noqa: E402
+from identity import client  # noqa: E402
 from stack import Stack  # noqa: E402
 
 SCENARIOS = HERE / "scenarios.json"
@@ -34,10 +35,25 @@ def new_traceparent():
     return "00-" + uuid.uuid4().hex + "-" + uuid.uuid4().hex[:16] + "-01"
 
 
+# 앱이 보낼 Authorization 헤더. user가 있으면 IdP stub에서 그 사용자의 토큰을 받는다(없으면 헤더 없음).
+# token: {"expiresIn": 초(음수면 만료된 토큰)}, {"exchange": true}(도구용 위임 토큰으로 바꿔서), {"tamper": true}(서명 뒤 본문 변조)
+def authorization(stack, req):
+    if "user" not in req:
+        return {}
+    opts, idp = req.get("token", {}), stack.urls["idp"]
+    token = client.user_token(idp, req["user"], opts.get("expiresIn"))
+    if opts.get("exchange"):
+        token = client.exchange(idp, token, client.workload_token(idp, req["agentId"]),
+                                "urn:agent-platform:tool:tool-search", "tools.read")
+    if opts.get("tamper"):
+        token = client.tamper(token)
+    return {"Authorization": "Bearer " + token}
+
+
 # 앱처럼 Platform APIs에 Agent 호출을 보낸다.
 def call_platform(stack, req, trace, _nonce=None):
     # Idempotency-Key 뒤에 무작위 값을 붙여서, 다시 실행해도 이전 결과(멱등성 캐시)가 돌아오지 않게 한다.
-    headers = {"Authorization": req["authorization"], "Idempotency-Key": req["idempotencyKey"] + "-" + uuid.uuid4().hex[:8],
+    headers = {**authorization(stack, req), "Idempotency-Key": req["idempotencyKey"] + "-" + uuid.uuid4().hex[:8],
                "traceparent": trace, **req.get("headers", {})}
     url = stack.urls["platform-api"] + "/v1/agents/" + req["agentId"] + "/invocations"
     return call_json("POST", url, req["body"], headers)

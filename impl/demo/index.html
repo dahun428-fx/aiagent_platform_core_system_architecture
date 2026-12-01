@@ -178,7 +178,7 @@ function requestSummary(s) {
     " · tenant ", el("code", {}, show(b.context && b.context.tenantId)),
     " · 분류 ", el("code", {}, show(b.context && b.context.dataClassification)),
     " · timeoutMs ", el("code", {}, show(b.execution && b.execution.timeoutMs)),
-    " · 인증 ", el("code", {}, r.authorization || "없음"), tail);
+    " · 인증 ", el("code", {}, r.user ? `${r.user} 토큰${r.token ? " " + JSON.stringify(r.token) : ""}` : "토큰 없음"), tail);
 }
 
 // 시나리오의 기대값 요약. 여러 단계(steps)면 단계마다 한 줄: 고장, 대기, 반복 횟수, 마지막 응답의 기대값

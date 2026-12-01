@@ -3,9 +3,10 @@
 GET  /v1/agents/<id>                               등록된 Agent의 Agent Card(Registry 최신 버전), 없으면 404
 POST /v1/agents/<id>/invocations                   호출. 등록되지 않은 Agent면 404, Registry에 닿지 않으면 503
 GET  /v1/agents/<id>/invocations/<invocationId>    저장된 호출 결과(PostgreSQL 표 invocations)
+인증은 IdP stub(impl/identity/idp.py)이 발급한 RFC 9068 JWT를 JWKS로 검증한다(없거나 틀리면 401, tenant가 다르면 403).
 오류는 RFC 9457 Problem Details, trace는 W3C traceparent(없으면 새로 만들어 응답 헤더로 돌려줌).
 
-호출 실행(사용자 인증·정책·Runtime)은 아직 참조 구현의 Platform을 쓰고, 모델·도구 호출만 별도 Agent Gateway 서비스
+호출 실행(정책·Runtime)은 아직 참조 구현의 Platform을 쓰고, 모델·도구 호출만 별도 Agent Gateway 서비스
 (모델 경로, 도구 경로)로 HTTP를 거쳐 보낸다. K3(Identity)·K4(Runtime)에서 바꾼다.
 
 모델 경로로 가는 요청에는 공유 비밀값(환경 변수 IMPL_INTERNAL_KEY)으로 만든 서명을 붙인다.
@@ -26,6 +27,7 @@ import uuid
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import jwt  # noqa: E402
 import psycopg  # noqa: E402
 from psycopg.types.json import Jsonb  # noqa: E402
 
@@ -37,6 +39,8 @@ ID = r"[a-z][a-z0-9.-]{1,63}"  # Agent 이름(Registry와 같은 규칙)
 AGENT_PATH = re.compile(f"/v1/agents/({ID})")
 INVOKE_PATH = re.compile(f"/v1/agents/({ID})/invocations")
 RESULT_PATH = re.compile(f"/v1/agents/({ID})/invocations/(inv-[0-9a-f]{{32}})")
+PLATFORM_AUDIENCE = "agent-platform"  # 정문 API가 받는 토큰의 대상(aud)
+REF_TOKEN = "Bearer mock-user"  # 참조 구현 Platform.invoke가 받는 고정 토큰(정문 밖으로 나가지 않음)
 REGISTRY_WAIT_S = 2.0  # Registry 확인을 기다리는 상한(초). 로컬 스켈레톤용 값이다.
 # 모델 경로가 남은 시간에 맞춰 먼저 504를 돌려줄 수 있도록, 여기서는 그보다 조금 더 기다린다.
 ANSWER_MARGIN_S = 0.1
@@ -204,11 +208,31 @@ def registered_card(registry_url, agent_id, traceparent):
     return card
 
 
+# Authorization: Bearer <토큰>을 검증한다. 서명(JWKS의 공개 키), 발급자, 대상(agent-platform), 만료, RFC 9068 필수 클레임과
+# 헤더 typ at+jwt를 본다. 토큰이 없거나 하나라도 틀리면 401, IdP의 JWKS를 받을 수 없으면 503.
+# 도구용 위임 토큰처럼 대상이 다른 토큰도 여기서 거부된다(token passthrough 방지).
+def verify_token(jwks, issuer, header):
+    if not header or not header.startswith("Bearer "):
+        raise ref.Fault(401, "UNAUTHENTICATED", "Bearer access token is required")
+    token = header[len("Bearer "):]
+    try:
+        if jwt.get_unverified_header(token).get("typ") != "at+jwt":
+            raise jwt.InvalidTokenError("not an RFC 9068 access token")
+        return jwt.decode(token, jwks.get_signing_key_from_jwt(token), algorithms=["RS256"], audience=PLATFORM_AUDIENCE,
+                          issuer=issuer, options={"require": ["iss", "sub", "aud", "exp", "iat", "jti", "client_id"]})
+    except jwt.PyJWKClientConnectionError:
+        raise ref.Fault(503, "UPSTREAM_UNAVAILABLE", "Identity provider unreachable") from None
+    except (jwt.InvalidTokenError, jwt.PyJWKClientError):
+        raise ref.Fault(401, "UNAUTHENTICATED", "Access token is invalid") from None
+
+
 # 정문 API 서버를 만든다. HTTP 처리(경로, 인증 확인, 헤더 검사, 오류 본문, trace)는 여기서 직접 하고,
 # 호출 실행은 참조 구현의 Platform.invoke에 맡긴다(모델·도구 호출만 HttpModelRoute·HttpToolRoute로 교체).
-# shortcut: 사용자 인증(고정 토큰)과 정책·Runtime은 아직 참조 구현이다. K3(Identity)·K4(Runtime)에서 바꾼다.
+# 사용자 인증은 IdP 토큰 검증으로 한다. shortcut: 정책·Runtime은 아직 참조 구현이라, 검증을 통과한 호출을 참조 구현이 받는
+# 고정 토큰(REF_TOKEN)으로 넘기고, 참조 구현은 토큰의 사용자 대신 예제 identity로 실행한다. K4(Runtime)에서 토큰의 신원을 넘긴다.
 # Agent 코드는 참조 구현 예제(agent-demo), templates/agents, impl/agents 폴더에서 읽지만, Registry에 등록된 Agent만 호출된다.
-def make_server(gateway_url, tools_url, registry_url, key, database_url, port=0):
+def make_server(gateway_url, tools_url, registry_url, idp_url, key, database_url, port=0):
+    jwks = jwt.PyJWKClient(idp_url + "/.well-known/jwks.json", timeout=2)
     platform = ref.Platform(agents_dir=ref.ROOT / "templates/agents")
     for agent_dir in sorted((Path(__file__).resolve().parent / "agents").iterdir()):
         platform.register(agent_dir)
@@ -226,13 +250,16 @@ def make_server(gateway_url, tools_url, registry_url, key, database_url, port=0)
             super().end_headers()
 
         # 오류는 RFC 9457 Problem Details로, 요청의 traceparent에서 trace id를 담는다.
+        # 401에는 RFC 6750의 WWW-Authenticate 헤더를 붙여 Bearer 토큰이 필요하다고 알린다.
         def fail(self, exc):
-            self.send_json(exc.status, exc.problem(self.headers.get("traceparent")), "application/problem+json")
+            extra = None
+            if exc.status == 401:  # 토큰을 냈는데 틀렸을 때만 error 코드를 붙인다
+                extra = {"WWW-Authenticate": 'Bearer error="invalid_token"' if self.headers.get("Authorization") else "Bearer"}
+            self.send_json(exc.status, exc.problem(self.headers.get("traceparent")), "application/problem+json", extra)
 
-        # 정문 API는 모두 인증이 필요하다. shortcut: 참조 구현과 같은 고정 토큰. K3에서 JWT 검증으로 바꾼다.
+        # 정문 API는 모두 인증이 필요하다. Bearer 토큰(RFC 9068 JWT)을 IdP의 JWKS 공개 키로 검증하고 클레임을 돌려준다.
         def authenticate(self):
-            if self.headers.get("Authorization") != "Bearer mock-user":
-                raise ref.Fault(401, "UNAUTHENTICATED", "A mock user token is required for this loopback demo")
+            return verify_token(jwks, idp_url, self.headers.get("Authorization"))
 
         # GET: 기동 확인, 감사 기록, Agent 조회(Registry의 Agent Card), 호출 결과 조회.
         def do_GET(self):
@@ -263,7 +290,7 @@ def make_server(gateway_url, tools_url, registry_url, key, database_url, port=0)
             current.retry_after = None
             trace = self.headers.get("traceparent")
             try:
-                self.authenticate()
+                claims = self.authenticate()
                 match = INVOKE_PATH.fullmatch(self.path)
                 if not match:
                     raise ref.Fault(404, "NOT_FOUND", "Unknown path")
@@ -271,12 +298,16 @@ def make_server(gateway_url, tools_url, registry_url, key, database_url, port=0)
                 if timeout_header is not None and header_ms(timeout_header) is None:
                     raise ref.Fault(422, "VALIDATION_ERROR", "Request-Timeout-Ms must be a positive integer")
                 body = self.read_json()
+                # tenant는 토큰이 정한다. 본문의 tenant는 앱의 주장일 뿐이라 토큰과 다르면 거부한다.
+                if not isinstance(body, dict) or body.get("context", {}).get("tenantId") != claims.get("tenant_id"):
+                    raise ref.Fault(403, "FORBIDDEN", "Token tenant does not match the request")
+                if "agents.invoke" not in claims.get("scope", "").split():
+                    raise ref.Fault(403, "FORBIDDEN", "Token lacks agents.invoke scope")
                 # 시계는 Registry 확인 전에 켠다. Registry에 걸린 시간도 앱이 준 시간에 들어간다.
                 current.deadline = deadline_for(body, timeout_header)
                 try:
                     registered_card(registry_url, match[1], trace)
-                    result = platform.invoke(match[1], body, self.headers.get("Authorization"),
-                                             self.headers.get("Idempotency-Key"), trace)
+                    result = platform.invoke(match[1], body, REF_TOKEN, self.headers.get("Idempotency-Key"), trace)
                 finally:
                     current.deadline = None
                 store.save(match[1], result)
@@ -299,12 +330,13 @@ if __name__ == "__main__":
     parser.add_argument("--gateway", required=True)
     parser.add_argument("--tools", required=True)
     parser.add_argument("--registry", required=True)
+    parser.add_argument("--idp", required=True)
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
     # 서명 키가 없으면 모델 경로가 모든 요청을 거부하고, DB가 없으면 결과를 저장할 수 없으므로 아예 뜨지 않는다.
     for name in (KEY_ENV, DATABASE_ENV):
         if not os.environ.get(name):
             sys.exit(f"{name} is required")
-    server = make_server(args.gateway, args.tools, args.registry, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port)
+    server = make_server(args.gateway, args.tools, args.registry, args.idp, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port)
     print(server.server_address[1], flush=True)
     server.serve_forever()

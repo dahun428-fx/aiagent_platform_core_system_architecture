@@ -39,7 +39,7 @@ upstream 실패는 시간 초과 504, 연결 실패 503 `UPSTREAM_UNAVAILABLE`, 
 
 ## 스켈레톤 지도 (K0)
 
-[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent 등록(K1), Agent 호출(K2), Agent Gateway(S0~S6b) 단계가 초록이고, 나머지 7단계는 섹션 K3~K9에서 하나씩 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
+[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent 등록(K1), 토큰 발급(K3), Agent 호출(K2), Agent Gateway(S0~S6b) 단계가 초록이고, 나머지 6단계는 섹션 K4~K9에서 하나씩 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
 
 서비스끼리 주고받는 형식은 표준을 따른다. 따르는 표준과 버전은 [STANDARDS.md](STANDARDS.md)에 고정한다. 거부·장애 시나리오에는 막는 위험의 OWASP Agentic Top 10 번호(`owasp`)를 붙이고, `make scenarios` 표와 `make demo` 화면에 함께 보인다.
 
@@ -57,6 +57,20 @@ GET  /v1/agents/<name>/versions/<version>    그 버전의 Agent Card
 
 PostgreSQL 표 `agent_cards`에 (이름, 버전)마다 한 줄이다. 새 버전은 새 줄로 쌓이고, 이미 있는 버전을 다른 내용으로 다시 등록하면 409로 거부한다(덮어쓰기 금지). K9 Agent Tuning이 v2 후보를 이 표에 새 줄로 올린다.
 
+## Agent Identity (K3)
+
+`impl/identity/idp.py`는 로컬 IdP stub이다. 사람, Agent workload, 위임을 서로 다른 토큰으로 나눈다(IETF draft-ietf-wimse-aims의 설계 기준). 모든 토큰은 RFC 9068 JWT access token(헤더 `typ: at+jwt`, RS256)이고, 서명 키는 실행마다 새로 만들어 메모리에만 둔다. 받는 쪽은 토큰을 디코딩만 하지 않고 `/.well-known/jwks.json`의 공개 키로 검증한다.
+
+| 토큰 | 받는 방법(POST /token) | 주요 클레임 |
+|---|---|---|
+| 앱 사용자 토큰 | `grant_type=password`, `username` | `sub` 사용자, `aud` agent-platform, `tenant_id`, `scope` |
+| Agent workload 토큰 | `grant_type=client_credentials`, `client_id`=Agent 이름 | `sub` = SPIFFE ID `spiffe://agent-platform.local/agent/<name>`, 사람 정보 없음 |
+| 도구용 위임 토큰 | RFC 8693 `token-exchange`: 사용자 토큰(subject) + workload 토큰(actor) + `resource`(도구 하나, RFC 8707) + `scope` | `sub` 사용자 그대로, `act.sub` Agent, `aud` 도구 하나, 60초 |
+
+교환은 사용자가 가진 scope 안에서만 해 준다(넓으면 `invalid_scope`). actor가 없거나 사람 토큰이면, subject가 변조됐거나 이미 교환한 위임 토큰이면 거부한다. 오류는 RFC 6749의 `{"error", "error_description"}`이다.
+
+정문 API는 Bearer 토큰의 서명, 발급자, 대상(`agent-platform`), 만료, 필수 클레임을 검증한다. 토큰이 없거나 변조·만료됐거나, 도구용 위임 토큰처럼 대상이 다르면 401(`WWW-Authenticate: Bearer`)이다. tenant는 본문이 아니라 토큰이 정하므로, 본문의 `context.tenantId`가 토큰의 `tenant_id`와 다르면 403이다.
+
 ## Agent Platform APIs (K2)
 
 앱이 Agent를 부르는 정문이다(`impl/platform_api.py`). HTTP 처리는 직접 구현하고, **Registry에 등록된 Agent만** 호출한다. Agent 코드가 폴더에 있어도(예: `my-message-agent`) Registry에 없으면 404 `Agent is not registered`이고 모델은 한 번도 불리지 않는다.
@@ -67,12 +81,13 @@ POST /v1/agents/<id>/invocations                   호출 → 200 결과, Regist
 GET  /v1/agents/<id>/invocations/<invocationId>    저장된 호출 결과(PostgreSQL 표 invocations), 다른 Agent 아래면 404
 ```
 
-모든 경로에 인증이 필요하다(아직 고정 토큰, K3에서 JWT). 오류는 RFC 9457 Problem Details, `traceparent`가 없으면 새로 만들어 응답 헤더와 결과에 담는다. `Request-Timeout-Ms`가 1 이상의 정수가 아니면 422다. 스택은 Gateway 시나리오용 Agent(`agent-demo`, `my-tool-agent`)를 띄울 때 Registry에 등록해 두고(`impl/factory/seed/`), 관통 시나리오의 `invoice-summary`(`impl/agents/invoice-summary/`)는 `make skeleton`의 등록 단계가 등록한다.
+모든 경로에 IdP stub이 발급한 Bearer 토큰이 필요하다(아래 K3 절). 오류는 RFC 9457 Problem Details, `traceparent`가 없으면 새로 만들어 응답 헤더와 결과에 담는다. `Request-Timeout-Ms`가 1 이상의 정수가 아니면 422다. 스택은 Gateway 시나리오용 Agent(`agent-demo`, `my-tool-agent`)를 띄울 때 Registry에 등록해 두고(`impl/factory/seed/`), 관통 시나리오의 `invoice-summary`(`impl/agents/invoice-summary/`)는 `make skeleton`의 등록 단계가 등록한다.
 
-curl 한 줄로 호출해 보려면 `make stack`으로 띄운 뒤 출력된 platform-api 주소로:
+curl로 호출해 보려면 `make stack`으로 띄운 뒤 출력된 idp, platform-api 주소로 토큰을 받고 호출한다:
 
 ```sh
-curl -s -X POST <platform-api>/v1/agents/agent-demo/invocations -H 'Authorization: Bearer mock-user' \
+TOKEN=$(curl -s <idp>/token -d grant_type=password -d username=user-demo | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"])')
+curl -s -X POST <platform-api>/v1/agents/agent-demo/invocations -H "Authorization: Bearer $TOKEN" \
   -H 'Idempotency-Key: try-1' -H 'Content-Type: application/json' \
   -d '{"input":{"type":"message","content":"hello"},"context":{"tenantId":"tenant-demo","dataClassification":"internal"},"execution":{"mode":"sync","timeoutMs":5000}}'
 ```
@@ -113,7 +128,9 @@ make skeleton                  # 관통 시나리오 10단계가 어디까지 �
 - circuit과 rate limit 상태는 프로세스 메모리에만 있다. 모델 경로를 여러 개 띄우면 한도가 그 수만큼 늘고 circuit도 따로 열린다. 수평 확장 때 공유 저장소로 옮긴다.
 - circuit 기준(연속 3번, 1초)과 한도(1초 5번)는 코드 상수다. 운영 값은 upstream·tenant별 설정으로 받는다(TBD).
 - timeout은 소켓 동작(연결, 읽기 한 번)마다 걸린다. 조금씩 흘려 보내는 upstream은 deadline을 넘길 수 있다. 실제 upstream을 붙일 때 전체 시간 상한을 둔다.
-- Platform APIs의 사용자 인증은 아직 고정 토큰(`Bearer mock-user`)이고, 정책·Runtime은 참조 구현을 프로세스 안에서 쓴다. K3(Identity)·K4(Runtime)에서 바꾼다.
+- Platform APIs는 토큰을 검증한 뒤 호출을 참조 구현 Runtime에 넘기는데, 참조 구현은 토큰의 사용자 대신 예제 identity로 실행한다. K4(Runtime)에서 토큰의 신원을 넘긴다.
+- 위임 토큰(RFC 8693)은 발급만 하고, 도구 경로는 아직 내부 HMAC 서명과 프로세스 안 Credential Broker를 쓴다. K5(MCP 도구)에서 도구 경로가 위임 토큰을 검증하게 바꾼다.
+- IdP stub의 사용자 로그인은 비밀번호 없는 password grant 흉내이고, workload 토큰은 attestation 없이 발급한다. 실제는 OIDC 로그인(Keycloak, Entra 등)과 SPIRE 같은 workload 발급자다.
 - pending을 죽은 것으로 보는 6초는 도구 경로의 upstream 상한(5초)에 묶인 코드 상수다. 상한을 설정으로 받게 되면 함께 옮긴다.
 - worker가 죽은 뒤 다음 요청이 올 때까지 pending은 그대로다. 요청 없이 정리하는 작업(sweeper)은 없다.
 - Platform·Runtime은 첫 번째 worker(tool-route)만 부른다. worker 사이 부하 분산은 없다.
