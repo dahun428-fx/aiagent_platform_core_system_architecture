@@ -18,9 +18,10 @@
 | SPIFFE ID | 형식만 | K3 Agent workload ID `spiffe://agent-platform.local/agent/<name>` (SPIRE는 띄우지 않음) | 적용됨 (K3) |
 | IETF draft-ietf-wimse-aims | 초안 | K3 설계 기준: 사람·workload·위임 신원 분리, 정적 API 키 금지 | 설계 기준 (K3) |
 | MCP 2026-07-28 | 2026-07-28 | K5 청구서 조회 MCP 서버: 공식 Python SDK `mcp` 2.3.0, Streamable HTTP, 무상태, `Mcp-Method`·`Mcp-Name` 헤더(본문과 다르면 400), token passthrough 금지(대상이 이 서버인 위임 토큰만) | 적용됨 (K5) |
-| OPA 정책 결정 API 형식 | 형식만 | K6 공통 검사 서비스: `input` → `{allow, reasons}` | K6에서 |
-| OWASP Agentic Top 10 (OWASP Top 10 for Agentic Applications 2026) | 2026 | 시나리오의 위험 번호 태그, K6 검사 항목 | 태그 적용됨 |
-| OWASP MCP Top 10 | 현재판 | K5·K6 도구 쪽 검사 항목 | K5·K6에서 |
+| OPA 정책 결정 API 형식 | 형식만 | K6 공통 검사 서비스: `POST /v1/data/guardrails/decision`, `{"input"}` → `{"result": {allow, reasons}}` (OPA Data API 모양, 엔진은 내장 규칙) | 적용됨 (K6) |
+| OWASP Agentic Top 10 (OWASP Top 10 for Agentic Applications 2026) | 2026 | 시나리오의 위험 번호 태그, K6 검사 규칙의 `owasp` | 적용됨 (K0, K6) |
+| OWASP Top 10 for LLM Applications | 2025 | K6 Runtime 지점 `confidential-marker`의 `owasp`(LLM02:2025 Sensitive Information Disclosure). Agentic Top 10에 맞는 항목이 없는 규칙에만 쓴다 | 적용됨 (K6) |
+| OWASP MCP Top 10 | 현재판 | 도구 쪽 검사 항목 | 아직 (K6 도구 지점 규칙은 Agentic 번호 ASI01로 태그) |
 | OpenTelemetry GenAI 시맨틱 규약 | K7에서 그때 릴리스 태그로 고정 | K7 span 이름(`invoke_agent`, `execute_tool`, `chat`)과 `gen_ai.*` 속성, OTLP/HTTP | K7에서 |
 | evaluation.schema.json | 이 저장소 계약 | K8 평가 결과 형식 (표준 없음, 업계 권장: 결과 채점, code grader 우선, k회 시행) | K8에서 |
 
@@ -32,8 +33,9 @@ Platform APIs(K2)와 Agent Tuning(K9)은 공통 표준이 없다. K2는 오류(R
 
 | 번호 | 위험 | 이 저장소에서 붙이는 시나리오 |
 |---|---|---|
+| ASI01 | Agent Goal Hijack | K6 Guardrails `injected-instruction`(도구 결과·RAG 문서에 심긴 지시) |
 | ASI02 | Tool Misuse and Exploitation | 미승인 도구, 승인 없는·만료된·다른 요청의 승인, 같은 키 다른 인자 |
-| ASI03 | Identity and Privilege Abuse | 토큰 없음·변조·만료·대상 다름·다른 tenant(K3), 서명 없음·변조, scope 없음, tenant 불일치, 분류 낮춤, 기밀 데이터의 외부 모델 금지, 요청 무결성(헤더와 본문의 trace·멱등성 키 다름) |
+| ASI03 | Identity and Privilege Abuse | 토큰 없음·변조·만료·대상 다름·다른 tenant(K3), 서명 없음·변조, scope 없음, tenant 불일치, 분류 낮춤, 기밀 데이터의 외부 모델 금지, 요청 무결성(헤더와 본문의 trace·멱등성 키 다름), K6 Guardrails `secret-in-prompt`·`classification-above-policy` |
 | ASI04 | Agentic Supply Chain Vulnerabilities | Registry: 같은 버전 덮어쓰기, 필수 필드 없는 카드, A2A에 없는 필드, SemVer 아닌 버전 |
 | ASI08 | Cascading Failures | 시간 초과, upstream 오류·끊김, circuit breaker, 호출 한도 |
 | ASI10 | Rogue Agents | Platform APIs: Registry에 등록되지 않은 Agent 호출 |

@@ -166,6 +166,36 @@ def check_tool(stack, step):
     return True, "MCP tools/call invoice-lookup, 위임 토큰(sub user-demo, act invoice-summary), 토큰 없으면 401"
 
 
+# guard 단계: Guardrails 공통 검사 서비스와 집행 지점. 일반 청구서는 통과하고, 기밀 표시가 들어간 출력은 403으로 막혀야 한다.
+# 막은 것이 집행 지점 혼자가 아니라 검사 서비스의 결정인지 감사 기록(runtime 지점 거부, confidential-marker)으로 본다.
+# 아직 검색 경로가 없는 RAG 지점은 같은 결정 API에 직접 물어, 정책보다 높은 분류의 문서를 막는지 본다.
+def check_guard(stack, step):
+    auth = {"Authorization": "Bearer " + client.user_token(stack.urls["idp"], "user-demo")}
+
+    def invoke(content):
+        trace = run.new_traceparent()
+        body = {**load_ref().load("invocation"), "input": {"type": "message", "content": content}}
+        status, _, out = call_json("POST", stack.urls["platform-api"] + "/v1/agents/invoice-summary/invocations", body,
+                                   {**auth, "Idempotency-Key": "skeleton-" + uuid.uuid4().hex, "traceparent": trace})
+        decisions = [(r.get("point"), r.get("allow"), r.get("rules"))
+                     for r in run.trace_records(stack, "guardrails", trace.split("-")[1])]
+        return status, out, decisions
+
+    status, _, decisions = invoke(INVOICE)
+    if status != 200 or ("runtime", True, []) not in decisions:
+        return False, f"일반 청구서가 검사를 통과하지 못했다: {status} {decisions}"
+    status, out, decisions = invoke("[기밀] 내부 단가표: A사 납품가 9,800원")
+    if status != 403 or (out or {}).get("detail") != "Blocked by guardrail: confidential-marker":
+        return False, f"기밀 표시가 들어간 출력이 막히지 않았다: {status}"
+    if ("runtime", False, ["confidential-marker"]) not in decisions:
+        return False, f"검사 서비스에 Runtime 지점의 거부 결정이 없다: {decisions}"
+    rag = {"input": {"point": "rag", "text": "내부 문서", "classification": "internal", "documentClassification": "confidential"}}
+    status, _, out = call_json("POST", stack.urls["guardrails"] + "/v1/data/guardrails/decision", rag)
+    if status != 200 or out["result"]["allow"] is not False:
+        return False, "RAG 지점에서 정책보다 높은 분류의 문서를 통과시켰다"
+    return True, "일반 출력 통과, 기밀 출력은 Runtime 지점에서 403(confidential-marker), RAG 분류 초과 문서 거부"
+
+
 # gateway 단계: 이 단계에 적힌 기존 시나리오(정상 호출, 도구 쓰는 Agent, 승인된 쓰기)가 모두 통과해야 한다.
 # (통과 여부, 한 줄 설명)을 돌려준다.
 def check_gateway(stack, step):
@@ -180,7 +210,7 @@ def check_gateway(stack, step):
 
 # 단계 id → 확인 함수. 여기에 없는 단계는 아직 만들지 않은 것이다.
 CHECKS = {"register": check_register, "token": check_token, "invoke": check_invoke, "run": check_run,
-          "gateway": check_gateway, "tool": check_tool}
+          "gateway": check_gateway, "tool": check_tool, "guard": check_guard}
 
 
 # 스택을 새로 띄워 단계마다 확인하고, 끝나면 스택을 끈다. 단계마다 {id, title, layer, section, standard, state, detail}.

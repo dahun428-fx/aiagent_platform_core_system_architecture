@@ -15,6 +15,7 @@ MCP 도구(--mcp로 받은 MCP 서버의 invoice-lookup)를 부를 때는 Runtim
 정문 API가 실행 요청에 실어 보낸 사용자 토큰(subjectToken)과 이 Agent의 workload 토큰(actor)을 IdP에 내고,
 대상이 그 MCP 서버 하나(RFC 8707 resource)이고 scope가 tools.read인 60초짜리 토큰을 받아 도구 경로에 Authorization으로 보낸다.
 사용자 토큰은 토큰 교환에만 쓰고 도구 쪽으로는 보내지 않는다(token passthrough 금지).
+Agent의 최종 출력은 --guard 로 받은 Guardrails 공통 검사 서비스(Runtime 집행 지점)가 통과시켜야 앱에 돌려준다(K6).
 shortcut: Agent는 모두 이 프로세스 하나에서 돈다. 정문 API와는 분리되지만 Agent끼리는 분리되지 않는다(실제는 Agent마다 컨테이너·microVM).
 """
 from __future__ import annotations
@@ -38,18 +39,23 @@ from psycopg.types.json import Jsonb  # noqa: E402
 
 from identity import client  # noqa: E402
 from common import (DATABASE_ENV, KEY_ENV, SIGNATURE_HEADER, TIMEOUT_HEADER, JsonHandler, agent_dirs, current,  # noqa: E402
-                    keep_retry_after, load_ref, post_signed, serve, sign)
+                    guard_check, keep_retry_after, load_ref, post_signed, serve, sign)
 
 ref = load_ref()
 TASK_PATH = re.compile(r"/v1/tasks/(inv-[0-9a-f]{32})")
 # 모델 경로가 돌려준 upstream 실패 상태와 오류 코드(계약 0.2.0, ADR-038)
 UPSTREAM_FAULTS = {429: "RATE_LIMITED", 502: "UPSTREAM_ERROR", 503: "UPSTREAM_UNAVAILABLE", 504: "UPSTREAM_TIMEOUT"}
+GUARD_BLOCKED = "Blocked by guardrail: "  # Guardrails 집행 지점이 막았을 때 detail의 앞부분(뒤에 규칙 이름)
 
 
 # Gateway 경로의 거부·실패 응답을 Fault로 바꾼다. 정책 거부 403과 Gateway가 정한 upstream 실패(429·502·503·504)는
 # 같은 상태로 전하고 Retry-After도 앱 응답까지 전한다. 그 밖의 응답이면 None(부르는 쪽이 정한다).
-def gateway_fault(status, headers, name):
+# Guardrails가 막은 403은 막은 규칙 이름을 그대로 전하고(내용은 없다), 그 밖의 403은 "Policy denied"로 뭉뚱그린다.
+def gateway_fault(status, headers, name, out=None):
     if status == 403:
+        detail = out.get("detail") if isinstance(out, dict) else None
+        if isinstance(detail, str) and detail.startswith(GUARD_BLOCKED):
+            return ref.Fault(403, "FORBIDDEN", detail)
         return ref.Fault(403, "FORBIDDEN", "Policy denied")
     if status in UPSTREAM_FAULTS:
         keep_retry_after(headers)
@@ -75,7 +81,7 @@ class HttpModelRoute:
         #           모델 호출은 외부 효과가 없어 지금은 문제가 없다. 비용 중복을 막아야 할 때 앱 키로부터 만든다.
         status, headers, out = post_signed(self.base_url + "/v1/model-invocations", body, self.key, traceparent,
                                            "model-" + uuid.uuid4().hex, "Agent Gateway model route")
-        if fault := gateway_fault(status, headers, "model"):
+        if fault := gateway_fault(status, headers, "model", out):
             raise fault
         # 모델 경로의 그 밖의 응답(4xx, 500, 계약에 안 맞는 200)은 우리 쪽 upstream이 잘못 답한 것이므로 502.
         if status != 200:
@@ -117,7 +123,7 @@ class HttpToolRoute:
         extra = {"Authorization": "Bearer " + self.delegated_token(request["identity"]["agentId"], resource)} if resource else None
         status, headers, out = post_signed(self.base_url + "/v1/tool-invocations", request, self.key, request["traceparent"],
                                            request["idempotencyKey"], "Agent Gateway tool route", extra_headers=extra)
-        if fault := gateway_fault(status, headers, "tool"):
+        if fault := gateway_fault(status, headers, "tool", out):
             raise fault
         # 같은 키를 다른 인자로 보냈으면 409를 그대로 전한다(호출자 책임).
         if status == 409:
@@ -196,7 +202,8 @@ class TaskRecord:
 
 # Runtime 서버를 만든다. Agent 폴더를 모두 불러오고(코드 실행은 여기서만), 모델·도구 호출은 Gateway 서비스로 보낸다.
 # idp_url과 mcp_url이 있으면 MCP 도구(invoice-lookup)를 위임 토큰으로 부를 수 있다.
-def make_server(gateway_url, tools_url, key, database_url, port=0, idp_url=None, mcp_url=None):
+# guard_url이 있으면 Agent의 최종 출력을 Guardrails 공통 검사 서비스에 물은 뒤에만 돌려준다(Runtime 집행 지점).
+def make_server(gateway_url, tools_url, key, database_url, port=0, idp_url=None, mcp_url=None, guard_url=None):
     audit = []
 
     # 감사 기록: 참조 구현 Platform.record와 같은 허용 필드만 남긴다(사용자 입력·출력은 남기지 않음).
@@ -270,6 +277,9 @@ def make_server(gateway_url, tools_url, key, database_url, port=0, idp_url=None,
                 task.move("TASK_STATE_WORKING")
                 try:
                     result = runtime.execute(envelope, agent, body["requestKey"])
+                    # Guardrails Runtime 집행 지점: 최종 출력을 앱에 내보내기 전에 검사한다. 거부면 Task는 FAILED, 앱에는 403.
+                    guard_check(guard_url, "runtime", result["output"].get("content", ""), envelope["identity"],
+                                envelope["traceparent"])
                 except ref.Fault as exc:
                     task.move("TASK_STATE_FAILED", error={"status": exc.status, "code": exc.code})
                     raise
@@ -296,11 +306,12 @@ if __name__ == "__main__":
     parser.add_argument("--tools", required=True)
     parser.add_argument("--idp", help="위임 토큰을 받을 IdP")
     parser.add_argument("--mcp", help="MCP 도구를 둔 MCP 서버의 엔드포인트")
+    parser.add_argument("--guard", help="Guardrails 공통 검사 서비스")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
     for name in (KEY_ENV, DATABASE_ENV):
         if not os.environ.get(name):
             sys.exit(f"{name} is required")
-    server = make_server(args.gateway, args.tools, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port, args.idp, args.mcp)
+    server = make_server(args.gateway, args.tools, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port, args.idp, args.mcp, args.guard)
     print(server.server_address[1], flush=True)
     server.serve_forever()

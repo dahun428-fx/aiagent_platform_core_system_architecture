@@ -15,7 +15,7 @@ import run  # noqa: E402
 # 관통 시나리오의 단계 순서. 섹션 K1~K9가 하나씩 채운다(Gateway 단계는 S0~S6b로 이미 있다).
 STEPS = ["register", "token", "invoke", "run", "gateway", "tool", "guard", "trace", "evaluate", "tune"]
 # 지금까지 만든 단계. 섹션이 끝날 때마다 하나씩 늘어난다.
-BUILT = {"register", "token", "invoke", "run", "gateway", "tool"}
+BUILT = {"register", "token", "invoke", "run", "gateway", "tool", "guard"}
 # OWASP Top 10 for Agentic Applications 2026의 위험 번호
 OWASP_IDS = {f"ASI{n:02d}" for n in range(1, 11)}
 
@@ -259,6 +259,67 @@ class SkeletonRunTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertFalse(passed)
 
+    # guard 단계는 고장 난 집행 지점·검사 서비스를 통과시키지 않는다. 가짜 정문 API와 가짜 검사 서비스에 고장을 하나씩 심어 확인 함수만 본다:
+    # 일반 청구서도 막힘, 기밀 출력이 통과함, 막았는데 검사 서비스에 거부 결정이 없음(집행 지점이 검사 서비스를 부르지 않음),
+    # 검사 서비스가 RAG 지점의 분류 초과 문서를 통과시킴.
+    def test_guard_check_catches_each_broken_guard(self):
+        import threading
+        from common import JsonHandler, serve
+        import skeleton
+        broken = {"normal blocked": {"normal": 403}, "confidential passes": {"confidential": 200},
+                  "no deny decision": {"records": "allow-only"}, "rag open": {"rag_allow": True}}
+        from identity import idp  # 확인 함수가 사용자 토큰을 받아 쓰므로 실제 IdP stub을 띄운다
+        issuer = idp.make_server(0)
+        threading.Thread(target=issuer.serve_forever, daemon=True).start()
+        self.addCleanup(issuer.server_close)
+        self.addCleanup(issuer.shutdown)
+        for label, fault in broken.items():
+            calls = []
+
+            class FakePlatform(JsonHandler):
+                # 기밀 표시가 있으면 fault["confidential"](기본 403), 없으면 fault["normal"](기본 200)
+                def do_POST(self):
+                    content = self.read_json()["input"]["content"]
+                    blocked = "[기밀]" in content
+                    calls.append((self.headers.get("traceparent"), blocked))
+                    status = fault.get("confidential", 403) if blocked else fault.get("normal", 200)
+                    if status == 200:
+                        self.send_json(200, {"invocationId": "inv-1", "agentVersion": "1.0.0", "status": "succeeded",
+                                             "output": {"type": "message", "content": "mock:요약 지급 상태 미지급"}})
+                    else:
+                        self.send_json(403, {"code": "FORBIDDEN", "detail": "Blocked by guardrail: confidential-marker"})
+
+            class FakeGuard(JsonHandler):
+                # 결정 기록: 기밀 호출이면 runtime 거부, 아니면 runtime 통과. fault["records"]=="allow-only"면 모두 통과로 남긴다
+                def do_GET(self):
+                    deny_ok = fault.get("records") != "allow-only"
+                    self.send_json(200, [{"point": "runtime", "allow": not (blocked and deny_ok),
+                                          "rules": ["confidential-marker"] if blocked and deny_ok else [], "traceparent": t}
+                                         for t, blocked in calls])
+
+                # RAG 지점 결정: fault["rag_allow"](기본 거부)
+                def do_POST(self):
+                    self.read_json()
+                    allow = fault.get("rag_allow", False)
+                    self.send_json(200, {"result": {"allow": allow, "reasons": [] if allow else
+                                                    [{"rule": "classification-above-policy", "owasp": "ASI03"}]}})
+
+            servers = [serve(FakePlatform, 0), serve(FakeGuard, 0)]
+            for server in servers:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                urls = {"platform-api": f"http://127.0.0.1:{servers[0].server_address[1]}",
+                        "guardrails": f"http://127.0.0.1:{servers[1].server_address[1]}",
+                        "idp": f"http://127.0.0.1:{issuer.server_address[1]}"}
+                stack = type("FakeStack", (), {"urls": urls, "internal_key": "k"})
+                passed, _ = skeleton.check_guard(stack, {"id": "guard"})
+            finally:
+                for server in servers:
+                    server.shutdown()
+                    server.server_close()
+            with self.subTest(label):
+                self.assertFalse(passed)
+
     # token 단계는 사용자 scope보다 넓은 위임을 내주는 IdP를 통과시키지 않는다.
     # 실제 IdP stub을 띄우고, 교환 요청의 scope를 몰래 좁혀 언제나 성공하게 바꾼 클라이언트로 확인 함수만 본다.
     def test_token_check_fails_when_wider_scope_is_granted(self):
@@ -312,6 +373,7 @@ class SkeletonRunTests(unittest.TestCase):
                                                   "invoke": lambda stack, step: (True, "정상"),
                                                   "run": lambda stack, step: (True, "정상"),
                                                   "tool": lambda stack, step: (True, "정상"),
+                                                  "guard": lambda stack, step: (True, "정상"),
                                                   "gateway": lambda stack, step: (False, "고장")}):
             results = skeleton.run_journey()
         gateway = next(r for r in results if r["id"] == "gateway")

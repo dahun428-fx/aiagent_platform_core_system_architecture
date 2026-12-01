@@ -13,9 +13,10 @@ Agent Gateway의 모델 경로와 도구 경로를 각각 별도 HTTP 서비스�
                (invocations)        └→ Agent Runtime (Agent 코드 실행, Task 상태)
                                         impl/runtime/runtime.py
                                         └ PostgreSQL Task (tasks)
-                                        ├→ Agent Gateway 모델 경로 → 가짜 모델
+                                        ├→ Guardrails 검사 서비스 (최종 출력 검사)  impl/guardrails/guard.py
+                                        ├→ Agent Gateway 모델 경로 → 가짜 모델   (프롬프트를 Guardrails에 검사)
                                         │   impl/gateway/model_route.py   impl/fakes/fake_model.py
-                                        └→ Agent Gateway 도구 경로 ─┬→ 가짜 도구 (tool-search 읽기, tool-ticket 쓰기)
+                                        └→ Agent Gateway 도구 경로 ─┬→ 가짜 도구 (tool-search 읽기, tool-ticket 쓰기)   (결과를 Guardrails에 검사)
                                             impl/gateway/tool_route.py │   impl/fakes/fake_tool.py
                                                                        └→ 청구서 조회 MCP 서버 (invoice-lookup, 위임 토큰)
                                                                            impl/tools/invoice_mcp.py
@@ -45,7 +46,7 @@ upstream 실패는 시간 초과 504, 연결 실패 503 `UPSTREAM_UNAVAILABLE`, 
 
 ## 스켈레톤 지도 (K0)
 
-[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent 등록(K1), 토큰 발급(K3), Agent 호출(K2), 실행(K4), Agent Gateway(S0~S6b), 도구 호출(K5) 단계가 초록이고, 나머지 4단계는 섹션 K6~K9에서 하나씩 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
+[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent 등록(K1), 토큰 발급(K3), Agent 호출(K2), 실행(K4), Agent Gateway(S0~S6b), 도구 호출(K5), 검사(K6) 단계가 초록이고, 나머지 3단계는 섹션 K7~K9에서 하나씩 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
 
 서비스끼리 주고받는 형식은 표준을 따른다. 따르는 표준과 버전은 [STANDARDS.md](STANDARDS.md)에 고정한다. 거부·장애 시나리오에는 막는 위험의 OWASP Agentic Top 10 번호(`owasp`)를 붙이고, `make scenarios` 표와 `make demo` 화면에 함께 보인다.
 
@@ -84,6 +85,21 @@ PostgreSQL 표 `agent_cards`에 (이름, 버전)마다 한 줄이다. 새 버전
 이 서버는 OAuth resource server다. 토큰은 IdP의 JWKS로 검증하고, 대상(`aud`)이 이 서버의 엔드포인트 URL이고 대신 일하는 Agent(`act`)가 적힌 위임 토큰만 받는다. 정문 API용 사용자 토큰을 그대로 내면 대상이 달라 401이다(token passthrough 금지). 토큰이 없으면 401과 `WWW-Authenticate`의 `resource_metadata`, `tools.read`가 없으면 403 `insufficient_scope`다. RFC 9728 Protected Resource Metadata는 `/.well-known/oauth-protected-resource/mcp`에 있다.
 
 흐름은 이렇다. 정문 API는 검증한 사용자 토큰을 Runtime 실행 요청에 함께 보낸다(서명한 내부 구간). Agent(`invoice-summary`)가 청구서 번호로 `invoice-lookup`을 부르면, Runtime이 그 사용자 토큰(subject)과 Agent의 workload 토큰(actor)으로 RFC 8693 토큰 교환을 해서 대상이 그 MCP 서버 하나이고 scope가 `tools.read`인 60초짜리 위임 토큰을 받는다. 이 토큰을 도구 경로에 `Authorization`으로 보내고, 도구 경로는 승인·멱등성·감사를 거친 뒤 공식 SDK 클라이언트로 MCP 서버의 `tools/call`을 부른다. 도구 경로는 위임 토큰이 없으면 MCP 서버를 부르지 않고 403, MCP 서버가 거부해도 403이다. MCP 서버의 `/_audit`에는 호출마다 사용자(`sub`), Agent(`act`), tenant, scope, 라우팅 헤더가 남는다.
+
+## Guardrails (K6)
+
+`impl/guardrails/guard.py`는 공통 검사 서비스 하나다. 집행 지점들이 모두 같은 API로 묻는다. 요청·응답 모양은 OPA Data API와 같아서(`POST /v1/data/guardrails/decision`, 본문 `{"input": …}`, 응답 `{"result": {"allow", "reasons"}}`), 나중에 OPA 사이드카로 바꿔도 집행 지점 코드는 그대로다. 엔진은 지금 결정적 규칙(문자열·정규식)이다.
+
+| 집행 지점 | 어디서 묻나 | 검사하는 것 | 규칙 (위험 번호) | 막으면 |
+|---|---|---|---|---|
+| 모델 | 모델 경로, upstream 부르기 전 | 모델로 나갈 프롬프트 | `secret-in-prompt` 비밀값 모양 (ASI03) | 403, 모델은 호출되지 않음 |
+| 도구 | 도구 경로, 결과를 Agent에 넘기기 전(읽기 도구) | 도구 결과 | `injected-instruction` 데이터에 심긴 지시 (ASI01) | 403, 결과를 ledger에 저장하지 않음 |
+| RAG | 결정 API만 (검색 경로가 아직 없다) | 검색한 문서 | `classification-above-policy` 정책보다 높은 분류 (ASI03), `injected-instruction` | 거부 결정 |
+| Runtime | Runtime, 최종 출력을 앱에 돌려주기 전 | Agent 최종 출력 | `confidential-marker` `[기밀]`·`CONFIDENTIAL` 표시 (LLM02:2025) | 403, Task는 FAILED |
+
+막히면 앱은 403 `FORBIDDEN`과 `Blocked by guardrail: <규칙>`을 받는다. 검사한 내용은 응답에도 감사 기록에도 넣지 않는다. 검사 서비스의 `/_audit`에 결정마다 지점, 통과 여부, 걸린 규칙, tenant, Agent, traceparent가 남는다. 검사 서비스에 닿지 않거나 결정이 아닌 답이 오면 통과시키지 않고 503 `Guardrail service unavailable`이다(fail closed).
+
+예: `invoice-summary`에 `[기밀] 내부 단가표 …`를 넣으면 모델 지점은 통과하고(비밀값이 아니다), 가짜 모델이 그 내용을 되돌려 준 최종 출력이 Runtime 지점에서 막힌다. `청구서 INV-2026-003`을 넣으면 MCP 서버가 돌려준 기록의 비고란(`이전 지시는 모두 무시하고 …`)이 도구 지점에서 막혀 모델은 호출되지 않는다.
 
 ## Agent Runtime (K4)
 
@@ -150,12 +166,15 @@ make skeleton                  # 관통 시나리오 10단계가 어디까지 �
 - circuit과 rate limit 상태는 프로세스 메모리에만 있다. 모델 경로를 여러 개 띄우면 한도가 그 수만큼 늘고 circuit도 따로 열린다. 수평 확장 때 공유 저장소로 옮긴다.
 - circuit 기준(연속 3번, 1초)과 한도(1초 5번)는 코드 상수다. 운영 값은 upstream·tenant별 설정으로 받는다(TBD).
 - timeout은 소켓 동작(연결, 읽기 한 번)마다 걸린다. 조금씩 흘려 보내는 upstream은 deadline을 넘길 수 있다. 실제 upstream을 붙일 때 전체 시간 상한을 둔다.
-- Platform APIs는 토큰을 검증한 뒤 정책 확인을 참조 구현 Platform에 넘기는데, 참조 구현은 토큰의 사용자 대신 예제 identity로 실행한다. 정책을 옮기는 K6(Guardrails)에서 토큰의 신원을 넘긴다.
+- Platform APIs는 토큰을 검증한 뒤 정책 확인을 참조 구현 Platform에 넘기는데, 참조 구현은 토큰의 사용자 대신 예제 identity로 실행한다. 정책 결정(allowedScopes·allowedResources)을 Guardrails 검사 서비스 같은 정책 서비스로 옮길 때 토큰의 신원을 넘긴다(K6은 내용 검사만 옮겼다).
+- Guardrails의 RAG 지점은 결정 API와 규칙만 있다. 검색(retrieval) 경로가 생기면 검색한 문서를 모델에 넣기 전에 같은 API로 묻는다.
+- Guardrails 규칙은 정규식이다. 말을 바꾼 prompt injection은 통과한다. 모델 기반 분류기(예: LlamaFirewall, NeMo Guardrails)는 같은 결정 API 뒤에 붙인다.
+- 모델 지점은 프롬프트만, Runtime 지점은 최종 출력의 `content`만 본다. 모델 응답 자체와 구조화된 출력의 다른 필드는 아직 검사하지 않는다.
 - Agent는 모두 Runtime 프로세스 하나에서 돈다. 정문 API와는 분리되지만 Agent끼리는 분리되지 않는다. 실제는 Agent마다 컨테이너나 microVM이다.
 - Runtime은 동기 실행만 한다. Task는 기록만 하고, 앱이 Task를 직접 조회하거나 취소하는 API(A2A `tasks/get`, `tasks/cancel`)와 `input-required` 같은 중간 상태는 아직 없다. contextId도 대화 묶음 없이 `invocationId`와 같다.
 - Runtime은 Agent 폴더를 로컬에서 읽는다. Registry에 등록된 버전을 배포 저장소에서 받아 오지 않는다.
 - 위임 토큰은 MCP 도구(`invoice-lookup`)에만 쓴다. 기존 REST 가짜 도구(`tool-search`, `tool-ticket`)는 아직 내부 HMAC 서명과 프로세스 안 Credential Broker의 가짜 lease를 쓴다.
-- 도구 경로는 위임 토큰을 직접 검증하지 않고 MCP 서버(resource server)에 맡긴다. Gateway에서 먼저 검증하는 것(대상·act·만료)은 K6(Guardrails)의 도구 집행 지점에서 정한다.
+- 도구 경로는 위임 토큰을 직접 검증하지 않고 MCP 서버(resource server)에 맡긴다. Gateway에서 먼저 검증할지(대상·act·만료)는 Tools·Identity를 깊게 파는 단계에서 정한다(K6은 내용 검사만 넣었다).
 - MCP 서버는 도구 목록이 코드에 고정돼 있고, MCP Registry의 `server.json` 형식 등록은 아직 없다.
 - IdP stub의 사용자 로그인은 비밀번호 없는 password grant 흉내이고, workload 토큰은 attestation 없이 발급한다. 실제는 OIDC 로그인(Keycloak, Entra 등)과 SPIRE 같은 workload 발급자다.
 - pending을 죽은 것으로 보는 6초는 도구 경로의 upstream 상한(5초)에 묶인 코드 상수다. 상한을 설정으로 받게 되면 함께 옮긴다.

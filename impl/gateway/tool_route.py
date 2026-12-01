@@ -15,6 +15,9 @@ upstream 은 --upstream 으로 받은 가짜 도구 서버, DB 주소는 환경 
 MCP 도구(protocol mcp, 지금은 청구서 조회 invoice-lookup)는 --mcp 로 받은 MCP 서버를 공식 MCP SDK 클라이언트로 부른다(tools/call).
 이때 Runtime이 요청 헤더 Authorization에 실어 보낸 위임 토큰(RFC 8693, 대상이 그 MCP 서버)을 그대로 MCP 서버에 내고,
 토큰 검증은 MCP 서버(resource server)가 한다. 토큰이 없으면 MCP 서버를 부르지 않고 403, MCP 서버가 거부해도 403이다.
+
+Guardrails 도구 집행 지점(K6): 도구가 돌려준 결과를 Agent에 넘기기 전에 --guard 로 받은 공통 검사 서비스에 묻는다.
+거부면(예: 결과에 심긴 지시) 결과를 저장하지 않고 403이다. 읽기 도구만 해당한다(쓰기 결과는 이미 외부에 효과를 남겼다).
 """
 from __future__ import annotations
 
@@ -35,7 +38,7 @@ from mcp import Client  # noqa: E402
 from mcp.client.streamable_http import streamable_http_client  # noqa: E402
 
 from common import (DATABASE_ENV, KEY_ENV, SIGNATURE_HEADER, TIMEOUT_HEADER, JsonHandler, ResponseLost,  # noqa: E402
-                    call_json, load_ref, serve, sign)
+                    call_json, guard_check, load_ref, serve, sign)
 from ledger import EffectLedger  # noqa: E402
 from model_route import UPSTREAM_TIMEOUT_S, upstream_budget  # noqa: E402
 
@@ -138,9 +141,10 @@ class CredentialBroker(ref.CredentialBroker):
 class ToolRoute:
     """도구 경로의 실제 처리 로직. HTTP 처리와 분리해 두어 테스트에서 바로 부를 수 있다."""
 
-    def __init__(self, upstream, key, database_url, mcp_url=None):
+    def __init__(self, upstream, key, database_url, mcp_url=None, guard_url=None):
         self.upstream = upstream.rstrip("/")
         self.mcp_url = mcp_url  # MCP 도구를 둔 MCP 서버의 엔드포인트
+        self.guard_url = guard_url  # Guardrails 공통 검사 서비스(도구 집행 지점)
         self.key = key  # Platform과 공유하는 서명 키
         self.ledger = EffectLedger(database_url)
         self.audit = []
@@ -217,6 +221,9 @@ class ToolRoute:
         #    같은 키로 다시 시도할 수 있게 한다. 쓰기 도구의 응답을 잃은 경우는 execute가 unknown_outcome 결과를 돌려준다.
         try:
             result = self.execute(body, tool, policy, trace, budget, token)
+            # Guardrails 도구 집행 지점: 읽기 도구의 결과를 Agent에 넘기기 전에 검사한다. 거부면 저장하지 않고(release) 403.
+            if tool["effect"] != "write":
+                guard_check(self.guard_url, "tool", result["output"]["content"], identity, trace)
         except BaseException:
             self.ledger.release(ledger_key)
             raise
@@ -267,8 +274,8 @@ class ToolRoute:
 
 
 # HTTP 서버를 만든다. port 0이면 OS가 빈 포트를 골라 준다.
-def make_server(upstream, key, database_url, port=0, mcp_url=None):
-    route = ToolRoute(upstream, key, database_url, mcp_url)
+def make_server(upstream, key, database_url, port=0, mcp_url=None, guard_url=None):
+    route = ToolRoute(upstream, key, database_url, mcp_url, guard_url)
 
     class Handler(JsonHandler):
         # GET: 기동 확인과 감사 기록 조회만 있다.
@@ -320,12 +327,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--upstream", required=True)
     parser.add_argument("--mcp", help="MCP 도구를 둔 MCP 서버의 엔드포인트")
+    parser.add_argument("--guard", help="Guardrails 공통 검사 서비스")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
     # 서명 키와 DB 주소가 없으면 안전하게 동작할 수 없으므로 아예 뜨지 않는다.
     for name in (KEY_ENV, DATABASE_ENV):
         if not os.environ.get(name):
             sys.exit(f"{name} is required")
-    server = make_server(args.upstream, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port, args.mcp)
+    server = make_server(args.upstream, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port, args.mcp, args.guard)
     print(server.server_address[1], flush=True)
     server.serve_forever()
