@@ -25,6 +25,7 @@ import run  # noqa: E402
 import jwt  # noqa: E402
 
 from common import SIGNATURE_HEADER, call_json, load_ref, sign  # noqa: E402
+from evaluation import evaluate  # noqa: E402
 from identity import client  # noqa: E402
 from stack import Stack  # noqa: E402
 
@@ -237,6 +238,35 @@ def check_trace(stack, step):
     return True, f"trace 하나에 span {len(spans)}개(" + ", ".join(services) + "), 정문 → invoke_agent → execute_tool·chat"
 
 
+# evaluate 단계: golden dataset으로 invoice-summary를 평가한다(과제마다 한 번 시행). 점수가 기준을 넘는지는 보지 않는다
+# (v1은 미달이고 K9 튜닝이 고친다). 대신 평가가 제대로 됐는지 본다: 결과가 evaluation.schema.json 모양이고, 모든 과제를 채점했고,
+# 실패한 과제마다 실패 분류가 있고, 점수가 통과 과제 / 전체와 맞고, Registry에 그 Agent 버전과 함께 저장돼 다시 읽힌다.
+def check_evaluate(stack, step):
+    from jsonschema import ValidationError
+    report = evaluate.evaluate(stack.urls, trials=1)
+    record, cases = report["evaluation"], report["cases"]
+    try:
+        load_ref().validators()["evaluation"].validate(record)
+    except ValidationError:
+        return False, "평가 결과가 evaluation.schema.json 모양이 아니다"
+    if len(cases) != len(evaluate.load_dataset()["cases"]):
+        return False, f"채점하지 않은 과제가 있다: {len(cases)}개만 채점"
+    unclassified = [c["id"] for c in cases if not c["passed"] and not c["failures"]]
+    if unclassified:
+        return False, "실패했는데 실패 분류가 없는 과제: " + ", ".join(unclassified)
+    if record["score"] != round(sum(c["passed"] for c in cases) / len(cases), 4):
+        return False, f"점수 {record['score']}가 통과 과제 / 전체와 다르다"
+    url = f"{stack.urls['agent-registry']}/v1/agents/invoice-summary/versions/{record['agentVersion']}/evaluations"
+    stored = evaluate.store(stack.urls, record)
+    status, _, saved = call_json("GET", url)
+    if stored != 201 or status != 200 or record not in saved:
+        return False, f"평가 결과가 Registry에 저장되지 않았다: {stored}"
+    verdict = "통과" if record["passed"] else "미달"
+    kinds = ", ".join(f"{k} {v}건" for k, v in sorted(report["failures"].items())) or "없음"
+    return True, (f"{record['metric']} {record['score']} / 기준 {record['threshold']}({verdict}), 실패 분류: {kinds}, "
+                  f"Registry에 {record['agentVersion']}과 함께 저장")
+
+
 # gateway 단계: 이 단계에 적힌 기존 시나리오(정상 호출, 도구 쓰는 Agent, 승인된 쓰기)가 모두 통과해야 한다.
 # (통과 여부, 한 줄 설명)을 돌려준다.
 def check_gateway(stack, step):
@@ -251,7 +281,8 @@ def check_gateway(stack, step):
 
 # 단계 id → 확인 함수. 여기에 없는 단계는 아직 만들지 않은 것이다.
 CHECKS = {"register": check_register, "token": check_token, "invoke": check_invoke, "run": check_run,
-          "gateway": check_gateway, "tool": check_tool, "guard": check_guard, "trace": check_trace}
+          "gateway": check_gateway, "tool": check_tool, "guard": check_guard, "trace": check_trace,
+          "evaluate": check_evaluate}
 
 
 # 스택을 새로 띄워 단계마다 확인하고, 끝나면 스택을 끈다. 단계마다 {id, title, layer, section, standard, state, detail}.

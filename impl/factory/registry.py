@@ -5,9 +5,14 @@
 버전은 SemVer(MAJOR.MINOR.PATCH)이고, (이름, 버전) 한 쌍이 PostgreSQL 표 agent_cards의 한 줄이다.
 새 버전은 새 줄로 쌓이고 이미 있는 버전은 덮어쓰지 않는다(409). 조회는 최신 버전(SemVer 순서) 또는 특정 버전이다.
 
-POST /v1/agents                              Agent Card 등록 → 201, 같은 이름·버전이 있으면 409
-GET  /v1/agents/<name>                       최신 버전의 Agent Card
-GET  /v1/agents/<name>/versions/<version>    그 버전의 Agent Card
+POST /v1/agents                                          Agent Card 등록 → 201, 같은 이름·버전이 있으면 409
+GET  /v1/agents/<name>                                   최신 버전의 Agent Card
+GET  /v1/agents/<name>/versions/<version>                그 버전의 Agent Card
+POST /v1/agents/<name>/versions/<version>/evaluations    그 버전의 평가 결과 저장(evaluation.schema.json) → 201
+GET  /v1/agents/<name>/versions/<version>/evaluations    그 버전의 평가 결과 목록(저장한 순서)
+
+평가 결과는 Agent 버전에 붙는다(K8). 등록되지 않은 버전이면 404, 결과의 agentVersion이 주소의 버전과 다르면 422,
+같은 evaluationId를 다시 저장하면 409다. 평가 결과도 쌓이기만 하고 바뀌지 않는다.
 """
 from __future__ import annotations
 
@@ -30,6 +35,7 @@ ref = load_ref()
 NAME = re.compile(r"[a-z][a-z0-9.-]{1,63}")  # 조회 주소에 그대로 들어가므로 소문자·숫자·점·하이픈만
 SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")  # SemVer 2.0의 MAJOR.MINOR.PATCH(앞자리 0 금지)
 PATH = re.compile(r"/v1/agents/([^/]+)(?:/versions/([^/]+))?")
+EVALUATIONS = re.compile(r"/v1/agents/([^/]+)/versions/([^/]+)/evaluations")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS agent_cards (
@@ -38,6 +44,15 @@ CREATE TABLE IF NOT EXISTS agent_cards (
     card       jsonb NOT NULL,
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (name, version)
+);
+CREATE TABLE IF NOT EXISTS agent_evaluations (
+    name          text NOT NULL,
+    version       text NOT NULL,
+    evaluation_id text NOT NULL,
+    record        jsonb NOT NULL,
+    created_at    timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (name, version, evaluation_id),
+    FOREIGN KEY (name, version) REFERENCES agent_cards (name, version)
 );
 """
 
@@ -120,6 +135,19 @@ class Registry:
             return None
         return rows.get(version or latest(rows))
 
+    # 평가 결과 한 건을 그 버전에 붙여 넣는다. 같은 evaluationId가 이미 있으면 넣지 않고 False.
+    def add_evaluation(self, name, version, record):
+        with self.connect() as conn:
+            return conn.execute("INSERT INTO agent_evaluations (name, version, evaluation_id, record) VALUES (%s, %s, %s, %s)"
+                                " ON CONFLICT DO NOTHING", (name, version, record["evaluationId"], Jsonb(record))).rowcount == 1
+
+    # 그 버전의 평가 결과 목록(저장한 순서).
+    def evaluations(self, name, version):
+        with self.connect() as conn:
+            rows = conn.execute("SELECT record FROM agent_evaluations WHERE name = %s AND version = %s ORDER BY created_at",
+                                (name, version)).fetchall()
+        return [record for (record,) in rows]
+
 
 # HTTP 서버를 만든다. port 0이면 OS가 빈 포트를 골라 준다.
 def make_server(database_url, port=0):
@@ -139,6 +167,12 @@ def make_server(database_url, port=0):
             if self.path == "/health/ready":
                 self.send_json(200, {"status": "ok"})
                 return
+            if match := EVALUATIONS.fullmatch(self.path):
+                if registry.get(*match.groups()) is None:
+                    self.fail(ref.Fault(404, "NOT_FOUND", "Agent version not found"))
+                else:
+                    self.reply(200, registry.evaluations(*match.groups()))
+                return
             match = PATH.fullmatch(self.path)
             card = registry.get(*match.groups()) if match else None
             if card is None:
@@ -146,9 +180,12 @@ def make_server(database_url, port=0):
             else:
                 self.reply(200, card)
 
-        # POST /v1/agents: 카드를 검사하고 새 줄로 등록한다.
+        # POST /v1/agents: 카드를 검사하고 새 줄로 등록한다. POST …/evaluations: 그 버전에 평가 결과를 붙인다.
         def do_POST(self):
             try:
+                if match := EVALUATIONS.fullmatch(self.path):
+                    self.post_evaluation(*match.groups())
+                    return
                 if self.path != "/v1/agents":
                     raise ref.Fault(404, "NOT_FOUND", "Unknown path")
                 card = validate_card(self.read_json())
@@ -159,6 +196,18 @@ def make_server(database_url, port=0):
                 self.fail(exc)
             except (ValueError, TypeError):
                 self.fail(ref.Fault(400, "VALIDATION_ERROR", "Malformed request"))
+
+        # 평가 결과 저장: 버전이 등록돼 있어야 하고(404), 결과가 계약 모양이고 그 버전의 결과여야 한다(422).
+        def post_evaluation(self, name, version):
+            record = self.read_json()
+            if registry.get(name, version) is None:
+                raise ref.Fault(404, "NOT_FOUND", "Agent version not found")
+            ref.validate("evaluation", record)
+            if record["agentVersion"] != version:
+                raise ref.Fault(422, "VALIDATION_ERROR", "Evaluation agentVersion does not match the path")
+            if not registry.add_evaluation(name, version, record):
+                raise ref.Fault(409, "CONFLICT", "Evaluation already stored")
+            self.reply(201, record)
 
     return serve(Handler, port)
 

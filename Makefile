@@ -1,7 +1,7 @@
 # `make setup`으로 만든 .venv/bin/python 이 있으면 그것을, 없으면 python3 을 쓴다. PYTHON=... 으로 바꿀 수 있다.
 PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 
-.PHONY: setup scenarios skeleton demo stack test-impl db
+.PHONY: setup scenarios skeleton eval demo stack test-impl db
 
 # .venv 를 만들고 Python 의존성(jsonschema 등)을 설치한다.
 # uv 가 있으면 uv 를 쓴다. 없으면 venv 와 ensurepip 를 따로 실행해서, pip 설치가 실패할 때 실제 오류가 보이게 한다.
@@ -21,6 +21,10 @@ scenarios:
 # 관통 시나리오 10단계를 확인해 단계별 초록·빨강·아직 없음 표를 출력한다(스켈레톤이 얼마나 자랐는지).
 skeleton:
 	$(PYTHON) impl/skeleton/skeleton.py
+
+# golden dataset으로 invoice-summary를 평가해 과제별 결과·점수·실패 분류를 출력하고, 결과를 Registry에 저장한다.
+eval:
+	$(PYTHON) impl/evaluation/evaluate.py
 
 # 스택을 띄우고 브라우저에서 시나리오 화면(http://127.0.0.1:8700)을 연다.
 demo:

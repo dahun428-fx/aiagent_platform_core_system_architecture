@@ -1,6 +1,8 @@
 """가짜 모델 서버: Agent Gateway 모델 경로 뒤에 있는 upstream 역할. 실제 모델도, 비밀정보도 없다.
 
-POST /v1/chat      {"messages": [...]} → {"content": "mock:<마지막 메시지>", "usage": {...}}
+POST /v1/chat      {"messages": [...]} → {"content": "mock:<답>", "usage": {...}}
+                   답은 마지막 메시지 그대로다. 단, 메시지에 "Fields: a, b" 줄이 있으면 " / "로 나눈 조각 중 그 필드로 시작하는
+                   조각만 남긴다(하나도 없으면 그대로). 지시문(프롬프트)을 바꾸면 답이 바뀌는 가장 작은 결정적 규칙이다(K8 평가, K9 튜닝)
 GET  /_stats       → {"calls": n, "disconnects": n}   /v1/chat 호출 횟수, 답하기 전에 호출자가 연결을 끊은 횟수 (시나리오 판정용)
 POST /_reset       {고장}(선택) → 횟수를 0으로 되돌리고, 이번 시나리오의 고장을 정한다. 본문이 비면 고장 없음
 
@@ -13,6 +15,7 @@ POST /_reset       {고장}(선택) → 횟수를 0으로 되돌리고, 이번 �
 """
 from __future__ import annotations
 
+import re
 import select
 import socket
 import sys
@@ -22,6 +25,20 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import JsonHandler, serve  # noqa: E402
+
+
+FIELDS = re.compile(r"^Fields:(.*)$", re.MULTILINE)
+
+
+# 프롬프트에 "Fields:" 줄이 있으면 그 필드로 시작하는 조각만 " / "로 이어 돌려준다. 줄이 없거나 맞는 조각이 없으면 프롬프트 그대로.
+def answer(text):
+    found = FIELDS.search(text)
+    if not found:
+        return text
+    fields = [f.strip() for f in found[1].split(",") if f.strip()]
+    pieces = [p.strip() for line in text.splitlines() for p in line.split(" / ")]
+    kept = [p for p in pieces if any(p.startswith(f) for f in fields)]
+    return " / ".join(kept) if kept else text
 
 
 class State:
@@ -87,7 +104,7 @@ def make_server(port=0):
                 if fault.get("garbage"):
                     self.send_raw(200, b"<html>not json</html>")
                     return
-            out = "mock:" + text
+            out = "mock:" + answer(text)
             # 토큰 수는 단어 수로 흉내 낸다.
             self.send_json(200, {"content": out, "usage": {"inputTokens": len(text.split()), "outputTokens": len(out.split())}})
 

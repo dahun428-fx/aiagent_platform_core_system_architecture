@@ -476,6 +476,7 @@ class SkeletonRunTests(unittest.TestCase):
                                                   "tool": lambda stack, step: (True, "정상"),
                                                   "guard": lambda stack, step: (True, "정상"),
                                                   "trace": lambda stack, step: (True, "정상"),
+                                                  "evaluate": lambda stack, step: (True, "정상"),
                                                   "gateway": lambda stack, step: (False, "고장")}):
             results = skeleton.run_journey()
         gateway = next(r for r in results if r["id"] == "gateway")
