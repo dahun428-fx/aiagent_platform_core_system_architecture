@@ -41,6 +41,10 @@ def load_ref():
 class JsonHandler(BaseHTTPRequestHandler):
     """기본 HTTP 핸들러: 접속 로그를 끄고, 본문 크기를 제한해 JSON을 읽고, JSON으로 응답한다."""
 
+    # 응답은 헤더와 본문을 따로 보낸다. Nagle 알고리즘이 켜져 있으면 본문이 헤더의 ACK를 기다리는데, 받는 쪽이 ACK를
+    # 늦추면(delayed ACK, Windows는 최대 200ms) 응답 하나가 그만큼 늦는다. 서비스를 여러 번 거칠수록 쌓이므로 끈다(TCP_NODELAY).
+    disable_nagle_algorithm = True
+
     # 요청마다 찍히는 접속 로그를 끈다.
     def log_message(self, *_):
         pass
