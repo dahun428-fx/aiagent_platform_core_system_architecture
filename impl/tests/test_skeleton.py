@@ -15,7 +15,7 @@ import run  # noqa: E402
 # 관통 시나리오의 단계 순서. 섹션 K1~K9가 하나씩 채운다(Gateway 단계는 S0~S6b로 이미 있다).
 STEPS = ["register", "token", "invoke", "run", "gateway", "tool", "guard", "trace", "evaluate", "tune"]
 # 지금까지 만든 단계. 섹션이 끝날 때마다 하나씩 늘어난다.
-BUILT = {"register", "token", "invoke", "run", "gateway"}
+BUILT = {"register", "token", "invoke", "run", "gateway", "tool"}
 # OWASP Top 10 for Agentic Applications 2026의 위험 번호
 OWASP_IDS = {f"ASI{n:02d}" for n in range(1, 11)}
 
@@ -204,6 +204,61 @@ class SkeletonRunTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertFalse(passed)
 
+    # tool 단계는 고장 난 도구 경로를 통과시키지 않는다. 가짜 정문 API와 가짜 MCP 서버에 고장을 하나씩 심어 확인 함수만 본다:
+    # 결과에 도구가 준 내용이 없음, MCP 서버가 도구 호출을 받지 않음, 받은 토큰이 위임 토큰이 아님(actor 없음),
+    # 토큰 없는 요청을 MCP 서버가 받아 줌(401이 아님).
+    def test_tool_check_catches_each_broken_tool_path(self):
+        import threading
+        from common import JsonHandler, serve
+        import skeleton
+        good = {"method": "tools/call", "name": "invoice-lookup", "subject": "user-demo",
+                "actor": "spiffe://agent-platform.local/agent/invoice-summary"}
+        broken = {"no tool data": {"content": "mock:요약"}, "tool not called": {"records": []},
+                  "no actor": {"records": [{**good, "actor": None}]}, "open server": {"unauthenticated": 200}}
+        from identity import idp  # 확인 함수가 사용자 토큰을 받아 쓰므로 실제 IdP stub을 띄운다
+        issuer = idp.make_server(0)
+        threading.Thread(target=issuer.serve_forever, daemon=True).start()
+        self.addCleanup(issuer.server_close)
+        self.addCleanup(issuer.shutdown)
+        for label, fault in broken.items():
+            traces = []
+
+            class FakePlatform(JsonHandler):
+                # 호출은 성공하고, 결과 내용은 fault["content"](기본: 도구가 준 지급 상태가 들어 있음)
+                def do_POST(self):
+                    self.read_json()
+                    traces.append(self.headers.get("traceparent"))
+                    content = fault.get("content", "mock:Summarize invoice: INV-2026-001 / 지급 상태 미지급")
+                    self.send_json(200, {"invocationId": "inv-1", "agentVersion": "1.0.0", "status": "succeeded",
+                                         "output": {"type": "message", "content": content}})
+
+            class FakeMcp(JsonHandler):
+                # 감사 기록은 fault["records"](기본: 올바른 기록 하나)에 이번 trace를 붙여서
+                def do_GET(self):
+                    records = fault.get("records", [good])
+                    self.send_json(200, [{**r, "traceparent": t} for t in traces for r in records])
+
+                # 토큰 없는 MCP 요청에는 fault["unauthenticated"](기본 401)
+                def do_POST(self):
+                    self.read_json()
+                    self.send_json(fault.get("unauthenticated", 401), {"error": "invalid_token"})
+
+            servers = [serve(FakePlatform, 0), serve(FakeMcp, 0)]
+            for server in servers:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                urls = {"platform-api": f"http://127.0.0.1:{servers[0].server_address[1]}",
+                        "invoice-mcp": f"http://127.0.0.1:{servers[1].server_address[1]}",
+                        "idp": f"http://127.0.0.1:{issuer.server_address[1]}"}
+                stack = type("FakeStack", (), {"urls": urls, "internal_key": "k"})
+                passed, _ = skeleton.check_tool(stack, {"id": "tool"})
+            finally:
+                for server in servers:
+                    server.shutdown()
+                    server.server_close()
+            with self.subTest(label):
+                self.assertFalse(passed)
+
     # token 단계는 사용자 scope보다 넓은 위임을 내주는 IdP를 통과시키지 않는다.
     # 실제 IdP stub을 띄우고, 교환 요청의 scope를 몰래 좁혀 언제나 성공하게 바꾼 클라이언트로 확인 함수만 본다.
     def test_token_check_fails_when_wider_scope_is_granted(self):
@@ -256,6 +311,7 @@ class SkeletonRunTests(unittest.TestCase):
                                                   "token": lambda stack, step: (True, "정상"),
                                                   "invoke": lambda stack, step: (True, "정상"),
                                                   "run": lambda stack, step: (True, "정상"),
+                                                  "tool": lambda stack, step: (True, "정상"),
                                                   "gateway": lambda stack, step: (False, "고장")}):
             results = skeleton.run_journey()
         gateway = next(r for r in results if r["id"] == "gateway")
