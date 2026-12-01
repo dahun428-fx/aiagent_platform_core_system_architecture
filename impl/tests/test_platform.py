@@ -83,6 +83,36 @@ class PlatformApiTests(unittest.TestCase):
         self.assertRegex(echoed, r"^00-[0-9a-f]{32}-[0-9a-f]{16}-01$")
         self.assertEqual(result["traceparent"], echoed)
 
+    # deadline은 요청이 들어온 순간부터다. Registry 확인에 걸린 시간도 앱이 준 시간(Request-Timeout-Ms)에 들어가므로,
+    # Registry가 느리면 앱의 시간 안에 504로 끝낸다(Registry 확인이 끝난 뒤에야 시계를 켜면 그만큼 늦어진다).
+    def test_deadline_includes_registry_lookup(self):
+        import time
+        import platform_api
+        from common import JsonHandler, serve
+
+        # 400ms 뒤에야 답하는 Registry
+        class SlowRegistry(JsonHandler):
+            def do_GET(self):
+                time.sleep(0.4)
+                self.send_json(200, {"name": "agent-demo"})
+
+        registry = serve(SlowRegistry, 0)
+        threading.Thread(target=registry.serve_forever, daemon=True).start()
+        self.addCleanup(registry.server_close)
+        self.addCleanup(registry.shutdown)
+        server = platform_api.make_server(self.stack.urls["model-route"], self.stack.urls["tool-route"],
+                                          f"http://127.0.0.1:{registry.server_address[1]}", self.stack.internal_key,
+                                          self.stack.database_url)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        started = time.monotonic()
+        status, _, problem = call_json("POST", f"http://127.0.0.1:{server.server_address[1]}/v1/agents/agent-demo/invocations",
+                                       load_ref().load("invocation"),
+                                       {**AUTH, "Idempotency-Key": "test-slow-registry", "Request-Timeout-Ms": "200"})
+        self.assertEqual((status, problem["code"]), (504, "UPSTREAM_TIMEOUT"))
+        self.assertLess(time.monotonic() - started, 0.39)
+
     # Registry에 연결이 안 되면 등록 여부를 모르므로 호출하지 않고 503.
     def test_unreachable_registry_is_503(self):
         import platform_api

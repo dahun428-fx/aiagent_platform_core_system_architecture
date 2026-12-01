@@ -178,11 +178,18 @@ class InvocationStore:
 
 
 # Registry에서 그 Agent의 최신 Agent Card를 읽는다. 등록되지 않았으면 404, Registry에 닿지 않으면 503(등록 여부를 모르므로 호출하지 않음).
+# 이번 호출의 deadline(current.deadline)이 있으면 남은 시간까지만 기다리고, 넘기면 504.
 def registered_card(registry_url, agent_id, traceparent):
+    deadline = getattr(current, "deadline", None)
+    left = 2.0 if deadline is None else min(2.0, deadline - time.monotonic())
+    if left <= 0:
+        raise ref.Fault(504, "UPSTREAM_TIMEOUT", "Invocation deadline exceeded")
     try:
         status, _, card = call_json("GET", f"{registry_url}/v1/agents/{agent_id}", None,
-                                    {"traceparent": traceparent} if traceparent else None, timeout=2.0)
-    except (ConnectionError, TimeoutError):
+                                    {"traceparent": traceparent} if traceparent else None, timeout=left)
+    except TimeoutError:
+        raise ref.Fault(504, "UPSTREAM_TIMEOUT", "Agent Registry timed out") from None
+    except ConnectionError:
         raise ref.Fault(503, "UPSTREAM_UNAVAILABLE", "Agent Registry unreachable") from None
     if status == 404:
         raise ref.Fault(404, "NOT_FOUND", "Agent is not registered")
@@ -245,7 +252,7 @@ def make_server(gateway_url, tools_url, registry_url, key, database_url, port=0)
                 self.fail(exc)
 
         # POST /v1/agents/<id>/invocations: 등록된 Agent인지 Registry에 확인한 뒤 호출하고, 결과를 저장해 돌려준다.
-        # deadline은 본문의 execution.timeoutMs와 Request-Timeout-Ms 헤더 중 짧은 쪽이다.
+        # deadline은 본문의 execution.timeoutMs와 Request-Timeout-Ms 헤더 중 짧은 쪽이고, 요청이 들어온 순간부터 잰다.
         def do_POST(self):
             current.retry_after = None
             trace = self.headers.get("traceparent")
@@ -258,9 +265,10 @@ def make_server(gateway_url, tools_url, registry_url, key, database_url, port=0)
                 if timeout_header is not None and header_ms(timeout_header) is None:
                     raise ref.Fault(422, "VALIDATION_ERROR", "Request-Timeout-Ms must be a positive integer")
                 body = self.read_json()
-                registered_card(registry_url, match[1], trace)
+                # 시계는 Registry 확인 전에 켠다. Registry에 걸린 시간도 앱이 준 시간에 들어간다.
                 current.deadline = deadline_for(body, timeout_header)
                 try:
+                    registered_card(registry_url, match[1], trace)
                     result = platform.invoke(match[1], body, self.headers.get("Authorization"),
                                              self.headers.get("Idempotency-Key"), trace)
                 finally:
