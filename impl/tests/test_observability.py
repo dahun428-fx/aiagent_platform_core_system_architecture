@@ -143,10 +143,13 @@ class TraceTreeTests(unittest.TestCase):
     # 사용자 입력·출력 내용은 span에 들어가지 않는다.
     def test_blocked_invocation_is_traced_without_content(self):
         status, spans, _ = self.invoke("[기밀] 내부 단가표: A사 납품가 9,800원",
-                                       lambda s: find(s, "invoke_agent") and find(s, "guardrail runtime"))
+                                       lambda s: find(s, "invoke_agent") and find(s, "guardrail runtime") and find(s, "POST"))
         self.assertEqual(status, 403)
         agent, guard = find(spans, "invoke_agent"), find(spans, "guardrail runtime")
         self.assertEqual((agent["status"], agent["attributes"]["error.type"]), ("ERROR", "FORBIDDEN"))
+        front = find(spans, "POST")  # 정문 span도 오류로 표시된다(앱이 받은 403)
+        self.assertEqual((front["status"], front["attributes"]["error.type"], front["attributes"]["http.response.status_code"]),
+                         ("ERROR", "FORBIDDEN", 403))
         self.assertEqual((guard["attributes"]["guardrail.allow"], guard["attributes"]["guardrail.rules"]),
                          (False, ["confidential-marker"]))
         self.assertNotIn("단가표", json.dumps(spans, ensure_ascii=False))
