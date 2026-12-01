@@ -27,6 +27,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import jwt  # noqa: E402
 import psycopg  # noqa: E402
+import telemetry  # noqa: E402
+from telemetry import SpanKind  # noqa: E402
 from psycopg.types.json import Jsonb  # noqa: E402
 
 from common import (ANSWER_MARGIN_S, DATABASE_ENV, KEY_ENV, TIMEOUT_HEADER, JsonHandler, agent_dirs, call_json,  # noqa: E402
@@ -35,6 +37,7 @@ from common import (ANSWER_MARGIN_S, DATABASE_ENV, KEY_ENV, TIMEOUT_HEADER, Json
 ref = load_ref()
 ID = r"[a-z][a-z0-9.-]{1,63}"  # Agent 이름(Registry와 같은 규칙)
 AGENT_PATH = re.compile(f"/v1/agents/({ID})")
+INVOKE_ROUTE = "/v1/agents/{agentId}/invocations"  # span 이름과 http.route에 쓰는 경로 틀
 INVOKE_PATH = re.compile(f"/v1/agents/({ID})/invocations")
 RESULT_PATH = re.compile(f"/v1/agents/({ID})/invocations/(inv-[0-9a-f]{{32}})")
 PLATFORM_AUDIENCE = "agent-platform"  # 정문 API가 받는 토큰의 대상(aud)
@@ -196,6 +199,7 @@ def make_server(runtime_url, registry_url, idp_url, key, database_url, port=0):
         # 오류는 RFC 9457 Problem Details로, 요청의 traceparent에서 trace id를 담는다.
         # 401에는 RFC 6750의 WWW-Authenticate 헤더를 붙여 Bearer 토큰이 필요하다고 알린다.
         def fail(self, exc):
+            telemetry.mark_error(exc.code)
             extra = None
             if exc.status == 401:  # 토큰을 냈는데 틀렸을 때만 error 코드를 붙인다
                 extra = {"WWW-Authenticate": 'Bearer error="invalid_token"' if self.headers.get("Authorization") else "Bearer"}
@@ -228,11 +232,22 @@ def make_server(runtime_url, registry_url, idp_url, key, database_url, port=0):
             except ref.Fault as exc:
                 self.fail(exc)
 
+        # 호출 요청 하나를 OTel SERVER span으로 감싼다. 부모는 앱이 보낸 traceparent(없으면 새 trace). Runtime이 이 span의 자식이 된다.
+        def do_POST(self):
+            with telemetry.span("POST " + INVOKE_ROUTE, self.headers.get("traceparent"), SpanKind.SERVER,
+                                {"http.request.method": "POST", "http.route": INVOKE_ROUTE}) as span:
+                self.post()
+                span.set_attribute("http.response.status_code", self.status_sent)
+
         # POST /v1/agents/<id>/invocations: 등록된 Agent인지 Registry에 확인한 뒤 호출하고, 결과를 저장해 돌려준다.
         # deadline은 본문의 execution.timeoutMs와 Request-Timeout-Ms 헤더 중 짧은 쪽이고, 요청이 들어온 순간부터 잰다.
-        def do_POST(self):
+        def post(self):
             current.retry_after = None
-            trace = self.headers.get("traceparent")
+            # 앱이 traceparent를 보내지 않았으면 정문 span이 새 trace의 시작이다. 그 span을 이 호출의 traceparent로 쓴다
+            # (span을 내보내지 않는 설정이면 None이고, 참조 구현이 새로 만든다). trace-flags는 sampled(01)로 맞춘다:
+            # SDK는 Trace Context Level 2의 random 비트까지 켠 03을 쓰는데, 계약 예시·참조 구현은 Level 1의 01이다.
+            started = telemetry.outgoing_traceparent()
+            trace = self.headers.get("traceparent") or (started[:-2] + "01" if started else None)
             try:
                 claims = self.authenticate()
                 current.subject_token = self.headers["Authorization"][len("Bearer "):]
@@ -271,6 +286,7 @@ def make_server(runtime_url, registry_url, idp_url, key, database_url, port=0):
 
 # 단독 실행: 첫 줄에 포트 번호를 출력한다. stack.py가 이 줄을 읽어 주소를 안다.
 if __name__ == "__main__":
+    telemetry.setup("platform-api")  # IMPL_OTLP_ENDPOINT가 있으면 span을 로컬 수집기로 보낸다
     parser = argparse.ArgumentParser()
     parser.add_argument("--runtime", required=True)
     parser.add_argument("--registry", required=True)

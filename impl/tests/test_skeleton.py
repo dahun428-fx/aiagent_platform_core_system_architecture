@@ -3,6 +3,7 @@ import json
 import re
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 IMPL = Path(__file__).resolve().parents[1]
@@ -15,7 +16,7 @@ import run  # noqa: E402
 # 관통 시나리오의 단계 순서. 섹션 K1~K9가 하나씩 채운다(Gateway 단계는 S0~S6b로 이미 있다).
 STEPS = ["register", "token", "invoke", "run", "gateway", "tool", "guard", "trace", "evaluate", "tune"]
 # 지금까지 만든 단계. 섹션이 끝날 때마다 하나씩 늘어난다.
-BUILT = {"register", "token", "invoke", "run", "gateway", "tool", "guard"}
+BUILT = {"register", "token", "invoke", "run", "gateway", "tool", "guard", "trace"}
 # OWASP Top 10 for Agentic Applications 2026의 위험 번호
 OWASP_IDS = {f"ASI{n:02d}" for n in range(1, 11)}
 
@@ -164,7 +165,7 @@ class SkeletonRunTests(unittest.TestCase):
         self.addCleanup(issuer.server_close)
         self.addCleanup(issuer.shutdown)
         for label, fault in broken.items():
-            traces = []
+            traces, reads = [], []
 
             class FakePlatform(JsonHandler):
                 # 호출은 언제나 성공한다. 받은 traceparent를 기억해 감사 기록에 쓴다.
@@ -221,7 +222,7 @@ class SkeletonRunTests(unittest.TestCase):
         self.addCleanup(issuer.server_close)
         self.addCleanup(issuer.shutdown)
         for label, fault in broken.items():
-            traces = []
+            traces, reads = [], []
 
             class FakePlatform(JsonHandler):
                 # 호출은 성공하고, 결과 내용은 fault["content"](기본: 도구가 준 지급 상태가 들어 있음)
@@ -320,6 +321,66 @@ class SkeletonRunTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertFalse(passed)
 
+    # trace 단계는 끊기거나 규약에 안 맞는 trace를 통과시키지 않는다. 가짜 정문 API와 가짜 수집기에 고장을 하나씩 심어 확인 함수만 본다:
+    # span이 오지 않음, invoke_agent가 정문 span 아래에 없음(trace가 끊김), execute_tool·chat이 없음, gen_ai.operation.name이 없음.
+    def test_trace_check_catches_each_broken_trace(self):
+        import threading
+        from common import JsonHandler, serve
+        import skeleton
+        broken = {"no spans": {"drop": "all"}, "cut under front door": {"orphan": "invoke_agent"},
+                  "no tool span": {"drop": "execute_tool"}, "no chat span": {"drop": "chat"},
+                  "no gen_ai attributes": {"plain": True},
+                  # 정문 span은 맨 마지막에 끝나 늦게 온다. 다른 span이 먼저 와도 정문 span까지 기다려 green이어야 한다.
+                  "front span arrives late (green)": {"late": "POST"}}
+        from identity import idp  # 확인 함수가 사용자 토큰을 받아 쓰므로 실제 IdP stub을 띄운다
+        issuer = idp.make_server(0)
+        threading.Thread(target=issuer.serve_forever, daemon=True).start()
+        self.addCleanup(issuer.server_close)
+        self.addCleanup(issuer.shutdown)
+        for label, fault in broken.items():
+            traces, reads = [], []
+
+            class FakePlatform(JsonHandler):
+                # 호출은 성공하고 받은 traceparent를 기억한다
+                def do_POST(self):
+                    self.read_json()
+                    traces.append(self.headers.get("traceparent"))
+                    self.send_json(200, {"invocationId": "inv-1", "agentVersion": "1.0.0", "status": "succeeded",
+                                         "output": {"type": "message", "content": "ok"}})
+
+            class FakeCollector(JsonHandler):
+                # 올바른 트리(정문 → invoke_agent → execute_tool·chat)에서 fault대로 span을 빼거나 부모를 끊거나 속성을 지운다
+                def do_GET(self):
+                    reads.append(1)
+                    app_span = traces[-1].split("-")[2]
+                    tree = [("POST /v1/agents/{agentId}/invocations", "f1", app_span, "platform-api", {}),
+                            ("invoke_agent invoice-summary", "a1", "f1", "agent-runtime", {"gen_ai.operation.name": "invoke_agent"}),
+                            ("execute_tool invoice-lookup", "t1", "a1", "tool-route", {"gen_ai.operation.name": "execute_tool"}),
+                            ("chat stub", "c1", "a1", "model-route", {"gen_ai.operation.name": "chat"})]
+                    spans = [{"name": n, "spanId": i, "parentSpanId": "zz" if fault.get("orphan") and n.startswith(fault["orphan"]) else p,
+                              "service": svc, "attributes": {} if fault.get("plain") else a}
+                             for n, i, p, svc, a in tree
+                             if fault.get("drop") != "all" and not (fault.get("drop") and n.startswith(fault["drop"]))
+                             and not (fault.get("late") and len(reads) == 1 and n.startswith(fault["late"]))]
+                    self.send_json(200 if spans else 404, {"traceId": "x", "spans": spans})
+
+            servers = [serve(FakePlatform, 0), serve(FakeCollector, 0)]
+            for server in servers:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                urls = {"platform-api": f"http://127.0.0.1:{servers[0].server_address[1]}",
+                        "otel-collector": f"http://127.0.0.1:{servers[1].server_address[1]}",
+                        "idp": f"http://127.0.0.1:{issuer.server_address[1]}"}
+                stack = type("FakeStack", (), {"urls": urls, "internal_key": "k"})
+                with mock.patch.object(skeleton, "TRACE_WAIT_S", 0.3):
+                    passed, _ = skeleton.check_trace(stack, {"id": "trace"})
+            finally:
+                for server in servers:
+                    server.shutdown()
+                    server.server_close()
+            with self.subTest(label):
+                self.assertEqual(passed, "late" in fault)
+
     # token 단계는 사용자 scope보다 넓은 위임을 내주는 IdP를 통과시키지 않는다.
     # 실제 IdP stub을 띄우고, 교환 요청의 scope를 몰래 좁혀 언제나 성공하게 바꾼 클라이언트로 확인 함수만 본다.
     def test_token_check_fails_when_wider_scope_is_granted(self):
@@ -374,6 +435,7 @@ class SkeletonRunTests(unittest.TestCase):
                                                   "run": lambda stack, step: (True, "정상"),
                                                   "tool": lambda stack, step: (True, "정상"),
                                                   "guard": lambda stack, step: (True, "정상"),
+                                                  "trace": lambda stack, step: (True, "정상"),
                                                   "gateway": lambda stack, step: (False, "고장")}):
             results = skeleton.run_journey()
         gateway = next(r for r in results if r["id"] == "gateway")

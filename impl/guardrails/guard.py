@@ -29,6 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import JsonHandler, load_ref, serve  # noqa: E402
+import telemetry  # noqa: E402
 
 ref = load_ref()
 DECISION_PATH = "/v1/data/guardrails/decision"
@@ -98,6 +99,11 @@ def make_server(port=0):
                 self.send_json(400, ref.Fault(400, "VALIDATION_ERROR", "Malformed decision input").problem(),
                                "application/problem+json")
                 return
+            # 결정 하나를 span으로 남긴다(부모는 집행 지점이 보낸 traceparent 헤더). 검사한 내용은 넣지 않는다.
+            with telemetry.span("guardrail " + given["point"], self.headers.get("traceparent"), attributes={
+                    "guardrail.point": given["point"], "guardrail.allow": result["allow"],
+                    "guardrail.rules": [r["rule"] for r in result["reasons"]]}):
+                pass
             with lock:
                 audit.append({"component": "guardrails", "point": given["point"], "allow": result["allow"],
                               "rules": [r["rule"] for r in result["reasons"]], "tenantId": given.get("tenantId"),
@@ -109,6 +115,7 @@ def make_server(port=0):
 
 # 단독 실행: 첫 줄에 포트 번호를 출력한다. stack.py가 이 줄을 읽어 주소를 안다.
 if __name__ == "__main__":
+    telemetry.setup("guardrails")  # IMPL_OTLP_ENDPOINT가 있으면 span을 로컬 수집기로 보낸다
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()

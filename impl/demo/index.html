@@ -128,6 +128,7 @@ function renderFlow(services) {
     ["Agent Runtime", `${services["agent-runtime"] || ""} + PostgreSQL Task`],
     ["Guardrails", `검사 서비스 ${services["guardrails"] || ""}\n모델·도구·Runtime 지점`],
     ["Agent Gateway", `모델 경로 ${services["model-route"] || ""}\n도구 경로 ${services["tool-route"] || ""} + PostgreSQL`],
+    ["OTel 수집기", `${services["otel-collector"] || ""}\n/v1/traces/<traceId>`],
     ["가짜 upstream·MCP", `모델 ${services["fake-model"] || ""}\n도구 ${services["fake-tool"] || ""}\nMCP ${services["invoice-mcp"] || ""}`],
   ];
   const parts = [];

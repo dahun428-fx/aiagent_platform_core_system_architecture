@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -32,6 +33,7 @@ LABELS = {"green": "초록", "red": "빨강", "missing": "아직 없음"}
 TOOL = "urn:agent-platform:tool:tool-search"  # 위임 토큰을 쓸 도구 하나(RFC 8707 resource)
 WORKLOAD = "spiffe://agent-platform.local/agent/invoice-summary"  # invoice-summary Agent의 workload ID(SPIFFE)
 RUN_STATES = ["TASK_STATE_SUBMITTED", "TASK_STATE_WORKING", "TASK_STATE_COMPLETED"]  # 성공한 실행이 거치는 A2A 1.0 TaskState
+TRACE_WAIT_S = 5  # trace 단계가 span을 기다리는 최대 시간(초)
 INVOICE = "청구서 INV-2026-001 / 거래처 한빛상사 / 합계 1,250,000원 / 지급 기한 2026-12-31"  # 관통 시나리오의 입력
 
 
@@ -196,6 +198,45 @@ def check_guard(stack, step):
     return True, "일반 출력 통과, 기밀 출력은 Runtime 지점에서 403(confidential-marker), RAG 분류 초과 문서 거부"
 
 
+# trace 단계: 정문 API로 invoice-summary를 한 번 부르고, 로컬 수집기에서 그 trace를 읽는다. span이 trace 하나로 이어져야 한다:
+# 정문 span(부모 = 앱이 보낸 span) → invoke_agent → execute_tool·chat. 각 GenAI span에는 gen_ai.operation.name이 있어야 한다.
+# span은 배치로 조금 늦게 오므로 TRACE_WAIT_S까지 다시 읽는다.
+def check_trace(stack, step):
+    auth = {"Authorization": "Bearer " + client.user_token(stack.urls["idp"], "user-demo")}
+    body = {**load_ref().load("invocation"), "input": {"type": "message", "content": INVOICE}}
+    trace = run.new_traceparent()
+    status = call_json("POST", stack.urls["platform-api"] + "/v1/agents/invoice-summary/invocations", body,
+                       {**auth, "Idempotency-Key": "skeleton-" + uuid.uuid4().hex, "traceparent": trace})[0]
+    if status != 200:
+        return False, f"invoice-summary 호출 실패: {status}"
+    wanted = ("invoke_agent", "execute_tool", "chat")
+
+    def named(spans, prefix):
+        return next((s for s in spans if s["name"].startswith(prefix + " ")), None)
+
+    deadline, spans = time.monotonic() + TRACE_WAIT_S, []
+    while time.monotonic() < deadline:
+        code, _, out = call_json("GET", f"{stack.urls['otel-collector']}/v1/traces/{trace.split('-')[1]}")
+        spans = out["spans"] if code == 200 else []
+        if all(named(spans, w) for w in ("POST",) + wanted):  # 정문 span은 맨 마지막에 끝나므로 그것까지 기다린다
+            break
+        time.sleep(0.1)
+    found = {w: named(spans, w) for w in ("POST",) + wanted}
+    missing = [w for w, s in found.items() if s is None]
+    if missing:
+        return False, f"trace에 span이 없다: {', '.join(missing)}"
+    chain = [(found["POST"], trace.split("-")[2]), (found["invoke_agent"], found["POST"]["spanId"]),
+             (found["execute_tool"], found["invoke_agent"]["spanId"]), (found["chat"], found["invoke_agent"]["spanId"])]
+    broken = [s["name"] for s, parent in chain if s["parentSpanId"] != parent]
+    if broken:
+        return False, f"trace가 끊겼다(부모가 다름): {', '.join(broken)}"
+    unlabeled = [w for w in wanted if found[w]["attributes"].get("gen_ai.operation.name") != w]
+    if unlabeled:
+        return False, f"GenAI 규약 속성 gen_ai.operation.name이 없다: {', '.join(unlabeled)}"
+    services = sorted({s["service"] for s in spans})
+    return True, f"trace 하나에 span {len(spans)}개(" + ", ".join(services) + "), 정문 → invoke_agent → execute_tool·chat"
+
+
 # gateway 단계: 이 단계에 적힌 기존 시나리오(정상 호출, 도구 쓰는 Agent, 승인된 쓰기)가 모두 통과해야 한다.
 # (통과 여부, 한 줄 설명)을 돌려준다.
 def check_gateway(stack, step):
@@ -210,7 +251,7 @@ def check_gateway(stack, step):
 
 # 단계 id → 확인 함수. 여기에 없는 단계는 아직 만들지 않은 것이다.
 CHECKS = {"register": check_register, "token": check_token, "invoke": check_invoke, "run": check_run,
-          "gateway": check_gateway, "tool": check_tool, "guard": check_guard}
+          "gateway": check_gateway, "tool": check_tool, "guard": check_guard, "trace": check_trace}
 
 
 # 스택을 새로 띄워 단계마다 확인하고, 끝나면 스택을 끈다. 단계마다 {id, title, layer, section, standard, state, detail}.

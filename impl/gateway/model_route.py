@@ -34,10 +34,13 @@ from pathlib import Path
 # impl/ 를 import 경로에 넣어 공통 모듈(common.py)을 불러온다.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from common import (KEY_ENV, SIGNATURE_HEADER, TIMEOUT_HEADER, JsonHandler, call_json, guard_check, load_ref,  # noqa: E402
-                    serve, sign)
+                    same_trace, serve, sign)
+import telemetry  # noqa: E402
+from telemetry import GEN_AI, SpanKind  # noqa: E402
 
 # 참조 구현 모듈: 계약 검증(validate), 오류(Fault), 권한·라우팅(ModelGateway)을 여기서 가져다 쓴다.
 ref = load_ref()
+STUB_MODEL = "stub"  # 가짜 모델 이름(span 이름 chat {모델}과 gen_ai.request.model). shortcut: model-request에 모델 필드가 없다
 UPSTREAM_TIMEOUT_S = 5.0  # 모델 경로 자체 상한. 호출자가 남은 시간을 더 길게 보내도 이보다 오래 기다리지 않는다(ADR-038).
 MAX_ATTEMPTS = 3  # 첫 시도 포함 최대 시도 횟수
 FIRST_BACKOFF_S = 0.05  # 두 번째 시도 전 대기. 그다음은 두 배(0.05초 → 0.1초)
@@ -76,8 +79,19 @@ class ModelRoute:
             self.audit.append({"component": component, "traceparent": traceparent,
                                **{k: v for k, v in fields.items() if k in allowed}})
 
-    # 모델 호출 한 번: 서명 확인 → 입력 검사 → 권한·provider 선택 → 프롬프트 검사(Guardrails) → upstream 호출 → 감사 기록 → 결과 검증.
+    # 모델 호출 한 번을 OTel span(GenAI 규약 chat, CLIENT: 이 경로가 모델을 부르는 쪽)으로 감싼다.
+    # 부모는 헤더의 traceparent(Runtime의 invoke_agent span). provider·token 수는 결과에서 붙인다(프롬프트 내용은 넣지 않는다).
     def invoke(self, body, key, traceparent, signature, timeout_header=None):
+        with telemetry.span("chat " + STUB_MODEL, traceparent, SpanKind.CLIENT,
+                            {GEN_AI.GEN_AI_OPERATION_NAME: "chat", GEN_AI.GEN_AI_REQUEST_MODEL: STUB_MODEL}) as span:
+            result = self.handle(body, key, traceparent, signature, timeout_header)
+            span.set_attributes({GEN_AI.GEN_AI_PROVIDER_NAME: result["provider"],
+                                 GEN_AI.GEN_AI_USAGE_INPUT_TOKENS: result["usage"]["inputTokens"],
+                                 GEN_AI.GEN_AI_USAGE_OUTPUT_TOKENS: result["usage"]["outputTokens"]})
+            return result
+
+    # 모델 호출 한 번: 서명 확인 → 입력 검사 → 권한·provider 선택 → 프롬프트 검사(Guardrails) → upstream 호출 → 감사 기록 → 결과 검증.
+    def handle(self, body, key, traceparent, signature, timeout_header=None):
         # 0) 서명 확인. 없거나 틀리면 본문의 identity·policy를 믿을 수 없으므로 아무것도 하지 않고 403.
         #    compare_digest는 비교 시간이 일정해서, 응답 시간으로 서명을 한 글자씩 맞춰 보는 공격을 막는다.
         if not signature or not hmac.compare_digest(signature, sign(self.key, body)):
@@ -88,8 +102,8 @@ class ModelRoute:
         if not key or not key.strip():
             raise ref.Fault(422, "VALIDATION_ERROR", "Idempotency-Key is required")
         budget = upstream_budget(timeout_header)
-        # 2) 헤더와 본문의 traceparent가 다르면 추적이 갈라지므로 거부한다.
-        if traceparent is not None and traceparent != body["traceparent"]:
+        # 2) 헤더와 본문의 trace id가 다르면 추적이 갈라지므로 거부한다(부모 span id는 구간마다 다르다).
+        if traceparent is not None and not same_trace(traceparent, body["traceparent"]):
             raise ref.Fault(422, "VALIDATION_ERROR", "traceparent header and body differ")
         # 서명이 맞았으므로 identity·policy는 Platform이 보낸 그대로다. 그래도 호출마다 권한을 다시 검사한다(아래 3).
         identity, policy, trace = body["identity"], body["policy"], body["traceparent"]
@@ -269,6 +283,7 @@ def make_server(upstream, key, port=0, guard_url=None):
 
 # 단독 실행: 첫 줄에 포트 번호를 출력한다. stack.py가 이 줄을 읽어 주소를 안다.
 if __name__ == "__main__":
+    telemetry.setup("model-route")  # IMPL_OTLP_ENDPOINT가 있으면 span을 로컬 수집기로 보낸다
     parser = argparse.ArgumentParser()
     parser.add_argument("--upstream", required=True)
     parser.add_argument("--guard", help="Guardrails 공통 검사 서비스")
