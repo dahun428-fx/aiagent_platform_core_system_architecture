@@ -13,10 +13,11 @@ sys.path.insert(0, str(IMPL))
 sys.path.insert(0, str(IMPL / "scenarios"))
 
 from common import call_json, load_ref  # noqa: E402
+from identity import client  # noqa: E402
 import run  # noqa: E402
 from stack import Stack  # noqa: E402
 
-AUTH = {"Authorization": "Bearer mock-user"}
+AUTH = {}  # setUpClass에서 IdP stub이 발급한 user-demo 토큰으로 채운다
 
 
 class PlatformApiTests(unittest.TestCase):
@@ -24,6 +25,7 @@ class PlatformApiTests(unittest.TestCase):
     def setUpClass(cls):
         cls.stack = Stack().__enter__()
         cls.api = cls.stack.urls["platform-api"]
+        AUTH["Authorization"] = "Bearer " + client.user_token(cls.stack.urls["idp"], "user-demo")
 
     @classmethod
     def tearDownClass(cls):
@@ -101,7 +103,8 @@ class PlatformApiTests(unittest.TestCase):
         self.addCleanup(registry.server_close)
         self.addCleanup(registry.shutdown)
         server = platform_api.make_server(self.stack.urls["model-route"], self.stack.urls["tool-route"],
-                                          f"http://127.0.0.1:{registry.server_address[1]}", self.stack.internal_key,
+                                          f"http://127.0.0.1:{registry.server_address[1]}", self.stack.urls["idp"],
+                                          self.stack.internal_key,
                                           self.stack.database_url)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
@@ -121,7 +124,8 @@ class PlatformApiTests(unittest.TestCase):
         silent = socket.create_server(("127.0.0.1", 0))  # 연결은 받지만 아무 답도 하지 않는 서버
         self.addCleanup(silent.close)
         server = platform_api.make_server(self.stack.urls["model-route"], self.stack.urls["tool-route"],
-                                          f"http://127.0.0.1:{silent.getsockname()[1]}", self.stack.internal_key,
+                                          f"http://127.0.0.1:{silent.getsockname()[1]}", self.stack.urls["idp"],
+                                          self.stack.internal_key,
                                           self.stack.database_url)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
@@ -134,7 +138,7 @@ class PlatformApiTests(unittest.TestCase):
     def test_unreachable_registry_is_503(self):
         import platform_api
         server = platform_api.make_server(self.stack.urls["model-route"], self.stack.urls["tool-route"], "http://127.0.0.1:9",
-                                          self.stack.internal_key, self.stack.database_url)
+                                          self.stack.urls["idp"], self.stack.internal_key, self.stack.database_url)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)

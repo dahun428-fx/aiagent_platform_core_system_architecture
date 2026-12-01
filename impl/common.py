@@ -8,6 +8,7 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parents[1]  # 저장소 루트
@@ -87,7 +88,17 @@ class ResponseLost(ConnectionError):
 #           실제 upstream을 붙일 때 전체 시간 상한을 따로 둔다.
 def call_json(method, url, body=None, headers=None, timeout=5.0):
     data = None if body is None else json.dumps(body).encode()
-    req = Request(url, data=data, method=method, headers={"Content-Type": "application/json", **(headers or {})})
+    return send(Request(url, data=data, method=method, headers={"Content-Type": "application/json", **(headers or {})}), timeout)
+
+
+# OAuth 토큰 엔드포인트처럼 form(application/x-www-form-urlencoded)으로 POST한다(RFC 6749). 돌려주는 값과 예외는 call_json과 같다.
+def call_form(url, fields, timeout=5.0):
+    data = urlencode(fields).encode()
+    return send(Request(url, data=data, method="POST", headers={"Content-Type": "application/x-www-form-urlencoded"}), timeout)
+
+
+# 만든 요청을 보내고 (상태 코드, 헤더, JSON 본문)을 돌려준다. call_json·call_form이 함께 쓴다.
+def send(req, timeout):
     try:
         with urlopen(req, timeout=timeout) as response:
             return response.status, dict(response.headers), json.loads(response.read() or b"null")
