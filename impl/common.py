@@ -165,3 +165,27 @@ def agent_dirs():
     for parent in (ROOT / "templates" / "agents", Path(__file__).resolve().parent / "agents"):
         dirs += [d for d in sorted(parent.iterdir()) if (d / "agent-manifest.json").is_file()]
     return dirs
+
+
+GUARD_TIMEOUT_S = 2.0  # 검사 서비스 응답을 기다리는 상한
+GUARD_DECISION = "/v1/data/guardrails/decision"  # 검사 서비스의 결정 API(OPA Data API 모양)
+
+
+# 집행 지점이 공통 검사 서비스(impl/guardrails/guard.py)에 결정을 묻는다. guard_url이 없으면 검사하지 않는다(테스트용 단독 서비스).
+# 거부면 403 "Blocked by guardrail: <규칙>"(검사한 내용은 넣지 않는다). 닿지 않거나 결정이 아닌 답이면 통과시키지 않고 503(fail closed).
+def guard_check(guard_url, point, text, identity, traceparent, **fields):
+    if not guard_url:
+        return
+    fault = load_ref().Fault
+    given = {"point": point, "text": text, "tenantId": identity["tenantId"], "agentId": identity["agentId"],
+             "traceparent": traceparent, **fields}
+    try:
+        status, _, out = call_json("POST", guard_url.rstrip("/") + GUARD_DECISION, {"input": given}, timeout=GUARD_TIMEOUT_S)
+        allow = out["result"]["allow"] if status == 200 else None
+    except (ConnectionError, TimeoutError, ValueError, KeyError, TypeError):
+        allow = None
+    if allow is True:
+        return
+    if allow is False:
+        raise fault(403, "FORBIDDEN", "Blocked by guardrail: " + ", ".join(r["rule"] for r in out["result"]["reasons"]))
+    raise fault(503, "UPSTREAM_UNAVAILABLE", "Guardrail service unavailable")

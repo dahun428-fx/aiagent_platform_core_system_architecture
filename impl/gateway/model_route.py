@@ -17,6 +17,8 @@ upstream 실패는 계약 0.2.0(ADR-038)대로 나눈다: 시간 초과 504, 연
 
 보호 장치(S4): upstream이 연속으로 실패하면 circuit을 열어 잠시 upstream을 부르지 않고 바로 503을 준다.
 tenant·Agent마다 1초에 받을 수 있는 호출 수를 제한하고, 넘으면 429 RATE_LIMITED. 둘 다 Retry-After(초)를 붙인다.
+
+Guardrails 모델 집행 지점(K6): --guard 로 받은 공통 검사 서비스에 모델로 나갈 프롬프트를 묻고, 거부면 upstream을 부르지 않고 403.
 """
 from __future__ import annotations
 
@@ -31,7 +33,8 @@ from pathlib import Path
 
 # impl/ 를 import 경로에 넣어 공통 모듈(common.py)을 불러온다.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from common import KEY_ENV, SIGNATURE_HEADER, TIMEOUT_HEADER, JsonHandler, call_json, load_ref, serve, sign  # noqa: E402
+from common import (KEY_ENV, SIGNATURE_HEADER, TIMEOUT_HEADER, JsonHandler, call_json, guard_check, load_ref,  # noqa: E402
+                    serve, sign)
 
 # 참조 구현 모듈: 계약 검증(validate), 오류(Fault), 권한·라우팅(ModelGateway)을 여기서 가져다 쓴다.
 ref = load_ref()
@@ -55,9 +58,10 @@ def upstream_budget(header):
 class ModelRoute:
     """모델 경로의 실제 처리 로직. HTTP 처리와 분리해 두어 테스트에서 바로 부를 수 있다."""
 
-    def __init__(self, upstream, key):
+    def __init__(self, upstream, key, guard_url=None):
         self.upstream = upstream.rstrip("/")
         self.key = key  # Platform과 공유하는 서명 키
+        self.guard_url = guard_url  # Guardrails 공통 검사 서비스(모델 집행 지점)
         self.audit = []  # 감사 기록. 여러 요청 스레드가 동시에 쓰므로 lock으로 보호한다.
         self.lock = threading.Lock()
         # 참조 구현의 ModelGateway를 라우터로 재사용한다. 감사 기록은 이 객체의 record로 모은다.
@@ -72,7 +76,7 @@ class ModelRoute:
             self.audit.append({"component": component, "traceparent": traceparent,
                                **{k: v for k, v in fields.items() if k in allowed}})
 
-    # 모델 호출 한 번: 서명 확인 → 입력 검사 → 권한·provider 선택 → upstream 호출 → 감사 기록 → 결과 검증.
+    # 모델 호출 한 번: 서명 확인 → 입력 검사 → 권한·provider 선택 → 프롬프트 검사(Guardrails) → upstream 호출 → 감사 기록 → 결과 검증.
     def invoke(self, body, key, traceparent, signature, timeout_header=None):
         # 0) 서명 확인. 없거나 틀리면 본문의 identity·policy를 믿을 수 없으므로 아무것도 하지 않고 403.
         #    compare_digest는 비교 시간이 일정해서, 응답 시간으로 서명을 한 글자씩 맞춰 보는 공격을 막는다.
@@ -91,6 +95,8 @@ class ModelRoute:
         identity, policy, trace = body["identity"], body["policy"], body["traceparent"]
         # 3) 권한 검사 + 데이터 분류에 맞는 provider 선택. 거부되면 403, 갈 곳이 없으면 503.
         provider = self.router.route(identity, policy)
+        # 3-1) Guardrails 모델 집행 지점: 모델로 나갈 프롬프트를 공통 검사 서비스에 묻는다. 거부면 upstream을 부르지 않고 403.
+        guard_check(self.guard_url, "model", "\n".join(m["content"] for m in body["messages"]), identity, trace)
         # 4) tenant·Agent별 호출 한도. 권한 검사 뒤에 세어서, 거부된 요청이 남의 한도를 쓰지 못하게 한다.
         self.limiter.take(identity["tenantId"], identity["agentId"])
         # 5) circuit이 열려 있으면 upstream을 부르지 않고 바로 503. 아니면 부르고(실패하면 deadline 안에서 재시도) 결과를 circuit에 반영한다.
@@ -221,8 +227,8 @@ class RateLimiter:
 
 
 # HTTP 서버를 만든다. port 0이면 OS가 빈 포트를 골라 준다.
-def make_server(upstream, key, port=0):
-    route = ModelRoute(upstream, key)
+def make_server(upstream, key, port=0, guard_url=None):
+    route = ModelRoute(upstream, key, guard_url)
 
     class Handler(JsonHandler):
         # GET: 기동 확인과 감사 기록 조회만 있다.
@@ -265,11 +271,12 @@ def make_server(upstream, key, port=0):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--upstream", required=True)
+    parser.add_argument("--guard", help="Guardrails 공통 검사 서비스")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
     # 키가 없으면 서명을 확인할 수 없으므로 아예 뜨지 않는다.
     if not os.environ.get(KEY_ENV):
         sys.exit(f"{KEY_ENV} is required")
-    server = make_server(args.upstream, os.environ[KEY_ENV], args.port)
+    server = make_server(args.upstream, os.environ[KEY_ENV], args.port, args.guard)
     print(server.server_address[1], flush=True)
     server.serve_forever()

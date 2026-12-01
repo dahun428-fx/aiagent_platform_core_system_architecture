@@ -120,12 +120,13 @@ function renderSummary() {
   box.replaceChildren(...pills);
 }
 
-// 요청 경로 띠: 클라이언트 → Platform APIs → Runtime → Gateway 모델·도구 경로 → 가짜 모델·도구, 서비스별 실제 주소 표시
+// 요청 경로 띠: 클라이언트 → Platform APIs → Runtime → Guardrails → Gateway 모델·도구 경로 → 가짜 모델·도구, 서비스별 실제 주소 표시
 function renderFlow(services) {
   const hops = [
     ["클라이언트", "이 화면 / make scenarios"],
     ["Platform APIs", services["platform-api"]],
     ["Agent Runtime", `${services["agent-runtime"] || ""} + PostgreSQL Task`],
+    ["Guardrails", `검사 서비스 ${services["guardrails"] || ""}\n모델·도구·Runtime 지점`],
     ["Agent Gateway", `모델 경로 ${services["model-route"] || ""}\n도구 경로 ${services["tool-route"] || ""} + PostgreSQL`],
     ["가짜 upstream·MCP", `모델 ${services["fake-model"] || ""}\n도구 ${services["fake-tool"] || ""}\nMCP ${services["invoice-mcp"] || ""}`],
   ];

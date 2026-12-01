@@ -1,4 +1,4 @@
-"""로컬 스택을 별도 프로세스로 띄운다: Agent Factory Registry, IdP stub, 청구서 조회 MCP 서버, 가짜 모델·가짜 도구 → Agent Gateway 모델 경로·도구 경로 → Agent Runtime → Platform APIs.
+"""로컬 스택을 별도 프로세스로 띄운다: Agent Factory Registry, IdP stub, 청구서 조회 MCP 서버, Guardrails 검사 서비스, 가짜 모델·가짜 도구 → Agent Gateway 모델 경로·도구 경로 → Agent Runtime → Platform APIs.
 
 각 서비스는 127.0.0.1의 빈 포트에 바인딩하고, 표준 출력 첫 줄에 그 포트를 출력한다.
 내부 구간 서명 키는 실행마다 새로 만들어 환경 변수로 넘긴다. 파일이나 저장소에는 남지 않는다.
@@ -137,6 +137,7 @@ class Stack:
             registry = self._start("agent-registry", "factory/registry.py")
             idp = self._start("idp", "identity/idp.py")
             mcp = self._start("invoice-mcp", "tools/invoice_mcp.py", "--idp", idp) + "/mcp"
+            guard = self._start("guardrails", "guardrails/guard.py")
             # Gateway 시나리오가 부르는 Agent(agent-demo, my-tool-agent)는 미리 등록한다. 관통 시나리오의
             # invoice-summary는 등록하지 않는다(make skeleton의 등록 단계가 등록한다). 이미 있으면(외부 DB) 409라 괜찮다.
             for card in sorted((HERE / "factory" / "seed").glob("*.card.json")):
@@ -145,12 +146,12 @@ class Stack:
                     raise RuntimeError(f"seeding {card.name} failed: {status}")
             model = self._start("fake-model", "fakes/fake_model.py")
             tool = self._start("fake-tool", "fakes/fake_tool.py")
-            model_route = self._start("model-route", "gateway/model_route.py", "--upstream", model)
-            tool_route = self._start("tool-route", "gateway/tool_route.py", "--upstream", tool, "--mcp", mcp)
+            model_route = self._start("model-route", "gateway/model_route.py", "--upstream", model, "--guard", guard)
+            tool_route = self._start("tool-route", "gateway/tool_route.py", "--upstream", tool, "--mcp", mcp, "--guard", guard)
             # 같은 DB를 쓰는 두 번째 도구 경로 worker. 동시 실행 시나리오가 두 worker에 요청을 나눠 보낸다.
-            self._start("tool-route-2", "gateway/tool_route.py", "--upstream", tool, "--mcp", mcp)
+            self._start("tool-route-2", "gateway/tool_route.py", "--upstream", tool, "--mcp", mcp, "--guard", guard)
             runtime = self._start("agent-runtime", "runtime/runtime.py", "--gateway", model_route, "--tools", tool_route,
-                                  "--idp", idp, "--mcp", mcp)
+                                  "--idp", idp, "--mcp", mcp, "--guard", guard)
             self._start("platform-api", "platform_api.py", "--runtime", runtime, "--registry", registry, "--idp", idp)
         except Exception:
             self.close()
