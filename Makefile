@@ -1,7 +1,7 @@
 # `make setup`으로 만든 .venv/bin/python 이 있으면 그것을, 없으면 python3 을 쓴다. PYTHON=... 으로 바꿀 수 있다.
 PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 
-.PHONY: setup scenarios skeleton eval tune demo stack test-impl db
+.PHONY: setup scenarios skeleton eval tune devtools demo stack test-impl db
 
 # .venv 를 만들고 Python 의존성(jsonschema 등)을 설치한다.
 # uv 가 있으면 uv 를 쓴다. 없으면 venv 와 ensurepip 를 따로 실행해서, pip 설치가 실패할 때 실제 오류가 보이게 한다.
@@ -29,6 +29,10 @@ eval:
 # v1 평가 → 실패 분류로 v2 후보 → Runtime에 후보 배포 → 재평가 → 등록 게이트를 한 바퀴 실행하고 결과를 출력한다.
 tune:
 	$(PYTHON) impl/tuning/tune.py
+
+# 스택을 띄우고 브라우저에서 DevTools 화면(http://127.0.0.1:8710)을 연다: 10단계, Agent 버전·평가, 호출 trace, 평가·튜닝.
+devtools:
+	$(PYTHON) impl/devtools/server.py
 
 # 스택을 띄우고 브라우저에서 시나리오 화면(http://127.0.0.1:8700)을 연다.
 demo:

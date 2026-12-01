@@ -7,6 +7,7 @@
 
 POST /v1/agents                                          Agent Card 등록 → 201, 같은 이름·버전이 있으면 409
 GET  /v1/agents/<name>                                   최신 버전의 Agent Card
+GET  /v1/agents/<name>/versions                          모든 버전의 Agent Card(SemVer 순서)
 GET  /v1/agents/<name>/versions/<version>                그 버전의 Agent Card
 POST /v1/agents/<name>/versions/<version>/evaluations    그 버전의 평가 결과 저장(evaluation.schema.json) → 201
 GET  /v1/agents/<name>/versions/<version>/evaluations    그 버전의 평가 결과 목록(저장한 순서)
@@ -35,6 +36,7 @@ ref = load_ref()
 NAME = re.compile(r"[a-z][a-z0-9.-]{1,63}")  # 조회 주소에 그대로 들어가므로 소문자·숫자·점·하이픈만
 SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")  # SemVer 2.0의 MAJOR.MINOR.PATCH(앞자리 0 금지)
 PATH = re.compile(r"/v1/agents/([^/]+)(?:/versions/([^/]+))?")
+VERSIONS = re.compile(r"/v1/agents/([^/]+)/versions")
 EVALUATIONS = re.compile(r"/v1/agents/([^/]+)/versions/([^/]+)/evaluations")
 
 SCHEMA = """
@@ -135,6 +137,12 @@ class Registry:
             return None
         return rows.get(version or latest(rows))
 
+    # 그 Agent의 모든 버전 카드(SemVer 순서). 없으면 빈 목록.
+    def versions(self, name):
+        with self.connect() as conn:
+            rows = conn.execute("SELECT version, card FROM agent_cards WHERE name = %s", (name,)).fetchall()
+        return [card for _, card in sorted(rows, key=lambda row: tuple(int(p) for p in row[0].split(".")))]
+
     # 평가 결과 한 건을 그 버전에 붙여 넣는다. 같은 evaluationId가 이미 있으면 넣지 않고 False.
     def add_evaluation(self, name, version, record):
         with self.connect() as conn:
@@ -166,6 +174,13 @@ def make_server(database_url, port=0):
         def do_GET(self):
             if self.path == "/health/ready":
                 self.send_json(200, {"status": "ok"})
+                return
+            if match := VERSIONS.fullmatch(self.path):
+                cards = registry.versions(match[1])
+                if cards:
+                    self.reply(200, cards)
+                else:
+                    self.fail(ref.Fault(404, "NOT_FOUND", "Agent not found"))
                 return
             if match := EVALUATIONS.fullmatch(self.path):
                 if registry.get(*match.groups()) is None:
