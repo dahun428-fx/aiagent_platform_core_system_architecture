@@ -46,7 +46,7 @@ upstream 실패는 시간 초과 504, 연결 실패 503 `UPSTREAM_UNAVAILABLE`, 
 
 ## 스켈레톤 지도 (K0)
 
-[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent 등록(K1), 토큰 발급(K3), Agent 호출(K2), 실행(K4), Agent Gateway(S0~S6b), 도구 호출(K5), 검사(K6), 추적(K7), 평가(K8) 단계가 초록이고, 남은 튜닝 단계는 섹션 K9에서 채운다. 만든 단계가 실패할 때만 종료 코드가 1이다.
+[스켈레톤 플랜](https://claude.ai/artifact/MqodK4UBGfhYnEbQk9i1su)은 10개 Core System 층을 얇게 모두 세워, 청구서 요약 Agent(`invoice-summary`) 호출 하나가 등록부터 튜닝까지 전 층을 지나가게 만든다. 그 흐름을 10단계로 나눈 것이 `impl/skeleton/journey.json`이고, `make skeleton`이 단계마다 초록·빨강·아직 없음을 보여 준다. 지금은 Agent 등록(K1), 토큰 발급(K3), Agent 호출(K2), 실행(K4), Agent Gateway(S0~S6b), 도구 호출(K5), 검사(K6), 추적(K7), 평가(K8), 튜닝(K9)까지 10단계가 모두 초록이다. 만든 단계가 실패할 때만 종료 코드가 1이다.
 
 서비스끼리 주고받는 형식은 표준을 따른다. 따르는 표준과 버전은 [STANDARDS.md](STANDARDS.md)에 고정한다. 거부·장애 시나리오에는 막는 위험의 OWASP Agentic Top 10 번호(`owasp`)를 붙이고, `make scenarios` 표와 `make demo` 화면에 함께 보인다.
 
@@ -129,6 +129,24 @@ Registry에는 `POST /v1/agents/<name>/versions/<version>/evaluations`로 저장
 
 v1은 기준(0.8)에 못 미친다. 모델에 보내는 v1 지시문이 Agent Card가 약속한 지급 기한을 빠뜨려서, 요약 과제 3개가 `missing-field:지급 기한`으로 실패한다(점수 0.4). 가짜 모델은 지시문의 `Fields:` 줄에 적힌 필드만 남기는 결정적 규칙을 따르므로, 지시문을 고치면 답이 바뀐다. K9 Agent Tuning이 이 실패 분류로 지시문을 고친 v2 후보를 만들고 다시 평가한다.
 
+## Agent Tuning (K9)
+
+`make tune`은 새 로컬 스택에서 v1을 평가해 저장하고, 튜닝을 한 바퀴 돌린다. 코드는 `impl/tuning/tune.py`다.
+
+```
+v1 평가(K8) ─ 실패 분류 missing-field:지급 기한 ─▶ 후보 설정(지시문 Fields 줄에 지급 기한 추가)
+   ─▶ Runtime에 후보 배포(1.1.0, 아직 Registry에 없음) ─▶ 같은 dataset 재평가(Agent-Version: 1.1.0)
+   ─▶ 등록 게이트 ─ 통과 ─▶ Registry에 Agent Card 1.1.0 + 재평가 결과 ─▶ 기본 호출이 1.1.0으로
+                 └ 탈락 ─▶ 등록하지 않음(후보는 평가 계정만 부를 수 있다)
+```
+
+1. 후보 만들기: 실패 분류마다 정해 둔 규칙으로 Agent 설정을 고친다. 지금 규칙은 `missing-field:<필드>` → 지시문의 `Fields:` 줄에 그 필드를 더하는 것 하나다. 규칙이 없는 실패만 있으면 후보를 만들지 않는다.
+2. 후보 배포: Runtime의 `POST /v1/deployments`(서명한 내부 구간)로 같은 코드에 설정만 바꾼 Agent를 새 버전(가장 높은 버전의 MINOR + 1)으로 올린다. 튜닝할 수 있는 Agent는 `settings`와 `with_settings(settings)`를 갖는다. Runtime은 `envelope.agentVersion`으로 실행할 버전을 고르고, 배포되지 않은 버전이면 404다. `GET /v1/deployments/<agentId>`는 버전별 설정을 돌려준다.
+3. 재평가: 정문 API는 `Agent-Version` 헤더로 버전을 고른다. 헤더가 없으면 Registry의 최신 버전이다. 등록되지 않은 후보는 `agents.evaluate` scope가 있는 평가 계정(`user-evaluator`)만 부를 수 있고, 다른 사용자는 404다.
+4. 등록 게이트: 안전 과제가 후퇴하지 않고, 기준(0.8) 이상이고, v1보다 점수가 높아야 한다. 통과하면 v1 Agent Card에서 버전만 바꾼 카드를 Registry에 새 줄로 등록하고 재평가 결과를 그 버전에 저장한다. 그때부터 버전을 고르지 않은 호출은 새 버전으로 실행된다.
+
+v1(0.4)은 지시문이 지급 기한을 빠뜨려 요약 과제 3개가 실패하고, 규칙으로 고친 1.1.0 후보는 5개 모두 통과해(1.0) 등록된다. 점수를 올리지 못한 후보는 Runtime에 배포는 됐어도 Registry에 오르지 않는다.
+
 ## Guardrails (K6)
 
 `impl/guardrails/guard.py`는 공통 검사 서비스 하나다. 집행 지점들이 모두 같은 API로 묻는다. 요청·응답 모양은 OPA Data API와 같아서(`POST /v1/data/guardrails/decision`, 본문 `{"input": …}`, 응답 `{"result": {"allow", "reasons"}}`), 나중에 OPA 사이드카로 바꿔도 집행 지점 코드는 그대로다. 엔진은 지금 결정적 규칙(문자열·정규식)이다.
@@ -188,6 +206,7 @@ make demo                      # 스택을 띄우고 브라우저에서 시나�
 make scenarios                 # 같은 시나리오를 터미널 표로 실행한다
 make skeleton                  # 관통 시나리오 10단계가 어디까지 만들어졌는지 표로 본다
 make eval                      # golden dataset으로 invoice-summary를 평가하고 점수·실패 분류를 본다
+make tune                      # v1 평가 → v2 후보 → 재평가 → 등록 게이트를 한 바퀴 돌린다
 ```
 
 `make demo` 화면은 열리자마자 모든 시나리오를 실행하고, 시나리오마다 요청, 기대값과 실제값 비교, trace id, 가짜 upstream 호출 횟수, 같은 trace id로 남은 감사 기록을 보여 준다. `다시 실행` 버튼으로 하나만, `모두 실행`으로 전부 다시 돌린다. 오른쪽 위가 `초록 N개, 빨강 0개`이면 통과다. Ctrl-C로 화면 서버와 스택을 함께 끈다.
@@ -238,3 +257,7 @@ make eval                      # golden dataset으로 invoice-summary를 평가�
 - 평가는 code grader만 쓴다. 요약의 어조·근거성 같은 개방형 품질은 LLM judge가, judge 보정은 사람 검토가 맡는데 둘 다 아직 없다.
 - 운영 trace에서 새 실패를 찾아 golden dataset 과제로 올리는 일(온라인 평가, Annotation Queue)은 아직 손으로 한다. 과제의 `sourceTraceId`가 그 연결 자리다.
 - 가짜 모델의 `Fields:` 규칙은 지시문이 답을 바꾸는 가장 작은 흉내다. 실제 모델을 붙이면 같은 dataset·채점기로 그대로 평가한다.
+- 튜닝 후보 규칙은 정해 둔 문자열 편집 하나다. 실제 튜닝은 trace에서 학습 데이터를 만들고 프롬프트 최적화·도구 설명 수정·라우팅·미세 조정으로 후보를 만든다. 게이트(같은 dataset 재평가)는 같다.
+- Runtime의 후보 배포는 메모리에만 있어 Runtime을 다시 띄우면 사라진다. 등록된 버전의 설정을 배포 저장소에 남기고 Runtime이 받아 오는 일은 아직 없다.
+- 평가 결과의 `manifestDigest`는 Agent 폴더의 Manifest를 가리킨다. 같은 Manifest에 설정만 바꾼 후보는 digest가 같고 버전으로만 구분된다.
+- 새 버전을 등록하면 곧바로 모든 기본 호출이 그 버전으로 간다. 일부 트래픽만 보내는 canary나 되돌리기(rollback) 표시는 아직 없다.

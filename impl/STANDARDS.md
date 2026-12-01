@@ -10,7 +10,7 @@
 | RFC 9457 Problem Details | RFC | 모든 오류 본문(`application/problem+json`) | 적용됨 |
 | W3C Trace Context | Level 1 | `traceparent` 전파 | 적용됨 |
 | IETF Idempotency-Key 헤더 (httpapi 초안) | 초안 | Platform APIs·도구 경로의 `Idempotency-Key` | 적용됨 |
-| A2A 1.0 Agent Card | 1.0 | K1 Registry 항목 형식(공식 `a2a-sdk` 1.3.1의 `AgentCard` 타입으로 검사), 버전은 SemVer, K9 새 버전 등록 | 적용됨 (K1) |
+| A2A 1.0 Agent Card | 1.0 | K1 Registry 항목 형식(공식 `a2a-sdk` 1.3.1의 `AgentCard` 타입으로 검사), 버전은 SemVer, K9 튜닝 후보가 등록 게이트를 통과하면 새 버전(새 줄)으로 등록 | 적용됨 (K1, K9) |
 | A2A 1.0 Task | 1.0 | K4 Runtime의 실행 기록: `TaskState`(지금 쓰는 값 SUBMITTED, WORKING, COMPLETED, FAILED), 출력은 artifact, 공식 `a2a-sdk` 1.3.1의 `Task` 타입으로 검사 | 적용됨 (K4) |
 | OAuth 2.0 / OIDC, JWT (RFC 7519), RFC 9068 JWT access token | RFC | K3 사람·workload 토큰(`PyJWT` 2.15.1, RS256, JWKS 검증), 토큰 엔드포인트 오류는 RFC 6749 | 적용됨 (K3) |
 | RFC 8693 토큰 교환, RFC 8707 resource indicator | RFC | K3 IdP stub의 토큰 교환: `act` 클레임으로 위임, `aud`는 도구 하나로 한정, 60초. K5에서 Runtime이 MCP 도구마다 교환하고 MCP 서버가 검증 | 적용됨 (K3, K5) |

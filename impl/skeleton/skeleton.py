@@ -26,6 +26,7 @@ import jwt  # noqa: E402
 
 from common import SIGNATURE_HEADER, call_json, load_ref, sign  # noqa: E402
 from evaluation import evaluate  # noqa: E402
+from tuning import tune  # noqa: E402
 from identity import client  # noqa: E402
 from stack import Stack  # noqa: E402
 
@@ -267,6 +268,33 @@ def check_evaluate(stack, step):
                   f"Registry에 {record['agentVersion']}과 함께 저장")
 
 
+# tune 단계: v1을 평가하고(과제마다 한 번) 한 바퀴 튜닝한다. 게이트를 통과한 후보가 새 버전으로 등록돼야 한다:
+# Registry 최신 Agent Card가 그 버전이고, 그 버전에 기준을 넘고 v1보다 나은 평가 결과가 저장돼 있고,
+# 버전을 고르지 않은 정문 API 호출이 그 버전으로 실행된다.
+def check_tune(stack, step):
+    baseline = evaluate.evaluate(stack.urls, trials=1)
+    outcome = tune.tune(stack.urls, stack.internal_key, baseline, trials=1)
+    version, before = outcome["registered"], baseline["evaluation"]
+    if not version:
+        return False, "v2 후보가 등록되지 않았다: " + outcome["gate"]["reason"]
+    registry = stack.urls["agent-registry"] + "/v1/agents/invoice-summary"
+    status, _, card = call_json("GET", registry)
+    if status != 200 or card.get("version") != version:
+        return False, f"Registry의 최신 Agent Card가 {version}이 아니다: {card.get('version') if status == 200 else status}"
+    status, _, saved = call_json("GET", f"{registry}/versions/{version}/evaluations")
+    better = [r for r in (saved if status == 200 else []) if r["passed"] and r["score"] > before["score"]]
+    if not better:
+        return False, f"{version}에 기준을 넘고 v1보다 나은 평가 결과가 없다"
+    auth = {"Authorization": "Bearer " + client.user_token(stack.urls["idp"], "user-demo")}
+    body = {**load_ref().load("invocation"), "input": {"type": "message", "content": INVOICE}}
+    status, _, result = call_json("POST", stack.urls["platform-api"] + "/v1/agents/invoice-summary/invocations", body,
+                                  {**auth, "Idempotency-Key": "skeleton-" + uuid.uuid4().hex})
+    if status != 200 or result.get("agentVersion") != version:
+        return False, f"기본 호출이 새 버전으로 가지 않았다: {status} {(result or {}).get('agentVersion')}"
+    return True, (f"{before['agentVersion']} 점수 {before['score']} → 후보 {version} 점수 {better[0]['score']}, "
+                  f"게이트 통과 후 Registry 등록, 기본 호출이 {version}으로")
+
+
 # gateway 단계: 이 단계에 적힌 기존 시나리오(정상 호출, 도구 쓰는 Agent, 승인된 쓰기)가 모두 통과해야 한다.
 # (통과 여부, 한 줄 설명)을 돌려준다.
 def check_gateway(stack, step):
@@ -282,7 +310,7 @@ def check_gateway(stack, step):
 # 단계 id → 확인 함수. 여기에 없는 단계는 아직 만들지 않은 것이다.
 CHECKS = {"register": check_register, "token": check_token, "invoke": check_invoke, "run": check_run,
           "gateway": check_gateway, "tool": check_tool, "guard": check_guard, "trace": check_trace,
-          "evaluate": check_evaluate}
+          "evaluate": check_evaluate, "tune": check_tune}
 
 
 # 스택을 새로 띄워 단계마다 확인하고, 끝나면 스택을 끈다. 단계마다 {id, title, layer, section, standard, state, detail}.

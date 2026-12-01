@@ -4,6 +4,9 @@ POST /v1/executions        정문 API가 보낸 실행 요청 {"envelope": runti
                            "subjectToken": 앱 사용자 토큰(MCP 도구용 토큰 교환에만 씀)}
                            내부 서명(X-Internal-Signature)이 없거나 틀리면 403. 성공하면 Agent 결과(result), 실패하면 RFC 9457.
 GET  /v1/tasks/<taskId>    기록된 Task(A2A 1.0 JSON). 서명 대상은 {"taskId": <taskId>}.
+POST /v1/deployments       후보 버전 배포 {"agentId", "version", "settings"} → 201(서명 필요). 같은 코드에 설정만 바꾼 Agent를
+                           그 버전으로 올린다(K9 튜닝). 이미 있는 버전 409, 모르는 Agent 404, 튜닝할 수 없는 Agent·틀린 설정 422
+GET  /v1/deployments/<agentId>  배포된 버전과 설정 {"agentId", "versions": {버전: settings}}. 서명 대상은 {"agentId": <agentId>}
 GET  /_audit               이 프로세스의 감사 기록(로컬 시나리오 확인용)
 
 Task 상태(A2A 1.0 TaskState): 받으면 TASK_STATE_SUBMITTED, Agent를 돌리기 직전 TASK_STATE_WORKING,
@@ -16,6 +19,8 @@ MCP 도구(--mcp로 받은 MCP 서버의 invoice-lookup)를 부를 때는 Runtim
 대상이 그 MCP 서버 하나(RFC 8707 resource)이고 scope가 tools.read인 60초짜리 토큰을 받아 도구 경로에 Authorization으로 보낸다.
 사용자 토큰은 토큰 교환에만 쓰고 도구 쪽으로는 보내지 않는다(token passthrough 금지).
 Agent의 최종 출력은 --guard 로 받은 Guardrails 공통 검사 서비스(Runtime 집행 지점)가 통과시켜야 앱에 돌려준다(K6).
+실행할 버전은 envelope.agentVersion이다. 처음에는 Agent 폴더의 Manifest 버전 하나가 배포돼 있고, 배포되지 않은 버전이면 404다.
+shortcut: 후보 배포는 메모리에만 있어 Runtime을 다시 띄우면 사라진다(실제는 배포 저장소에서 버전별 산출물을 받는다).
 shortcut: Agent는 모두 이 프로세스 하나에서 돈다. 정문 API와는 분리되지만 Agent끼리는 분리되지 않는다(실제는 Agent마다 컨테이너·microVM).
 """
 from __future__ import annotations
@@ -40,11 +45,12 @@ from psycopg.types.json import Jsonb  # noqa: E402
 from identity import client  # noqa: E402
 import telemetry  # noqa: E402
 from telemetry import GEN_AI, SpanKind  # noqa: E402
-from common import (DATABASE_ENV, KEY_ENV, SIGNATURE_HEADER, TIMEOUT_HEADER, JsonHandler, agent_dirs, current,  # noqa: E402
+from common import (DATABASE_ENV, KEY_ENV, SEMVER, SIGNATURE_HEADER, TIMEOUT_HEADER, JsonHandler, agent_dirs, current,  # noqa: E402
                     guard_check, keep_retry_after, load_ref, post_signed, serve, sign)
 
 ref = load_ref()
 TASK_PATH = re.compile(r"/v1/tasks/(inv-[0-9a-f]{32})")
+DEPLOYMENTS_PATH = re.compile(r"/v1/deployments/([a-z][a-z0-9.-]{1,63})")
 # 모델 경로가 돌려준 upstream 실패 상태와 오류 코드(계약 0.2.0, ADR-038)
 UPSTREAM_FAULTS = {429: "RATE_LIMITED", 502: "UPSTREAM_ERROR", 503: "UPSTREAM_UNAVAILABLE", 504: "UPSTREAM_TIMEOUT"}
 PROVIDER = "agent-platform"  # invoke_agent span의 gen_ai.provider.name: Agent를 실행하는 쪽(이 플랫폼)
@@ -214,10 +220,33 @@ def make_server(gateway_url, tools_url, key, database_url, port=0, idp_url=None,
         allowed = {"tenantId", "invocationId", "decisionId", "toolId", "provider"}
         audit.append({"component": component, "traceparent": traceparent, **{k: v for k, v in fields.items() if k in allowed}})
 
-    agents = {}
+    agents, deploy_lock = {}, threading.Lock()  # Agent id → {버전: Agent 기록}
     for agent_dir in agent_dirs():
         agent = ref.load_agent(agent_dir)
-        agents[agent["id"]] = agent
+        agents[agent["id"]] = {agent["version"]: agent}
+
+    # 후보 버전 배포: 같은 코드에 설정만 바꾼 Agent(adapter.with_settings)를 새 버전으로 올린다.
+    # 설정 키는 지금 설정과 같아야 하고 값은 문자열이다(튜닝이 지시문 같은 값만 바꾸게).
+    def deploy(body):
+        if not isinstance(body, dict) or not all(isinstance(body.get(k), str) for k in ("agentId", "version")):
+            raise ref.Fault(422, "VALIDATION_ERROR", "agentId and version are required")
+        versions = agents.get(body["agentId"])
+        if versions is None:
+            raise ref.Fault(404, "NOT_FOUND", "Agent is not deployed to the Runtime")
+        if not SEMVER.fullmatch(body["version"]):
+            raise ref.Fault(422, "VALIDATION_ERROR", "version must be SemVer MAJOR.MINOR.PATCH")
+        base = next(iter(versions.values()))  # Manifest에서 불러온 처음 버전
+        current_settings = getattr(base["adapter"], "settings", None)
+        settings = body.get("settings")
+        if current_settings is None:
+            raise ref.Fault(422, "VALIDATION_ERROR", "Agent is not tunable")
+        if not isinstance(settings, dict) or set(settings) != set(current_settings) or \
+                not all(isinstance(v, str) for v in settings.values()):
+            raise ref.Fault(422, "VALIDATION_ERROR", "settings must have the same keys as the Agent's settings")
+        with deploy_lock:
+            if body["version"] in versions:
+                raise ref.Fault(409, "CONFLICT", "Agent version already deployed")
+            versions[body["version"]] = {**base, "version": body["version"], "adapter": base["adapter"].with_settings(settings)}
     mcp_tools = {"invoice-lookup": mcp_url} if mcp_url else {}
     runtime = ref.Runtime(HttpModelRoute(gateway_url, key), HttpToolRoute(tools_url, key, idp_url, mcp_tools), record)
     store = TaskStore(database_url)
@@ -245,6 +274,12 @@ def make_server(gateway_url, tools_url, key, database_url, port=0, idp_url=None,
                     self.send_json(200, {"status": "ok"})
                 elif self.path == "/_audit":
                     self.send_json(200, list(audit))
+                elif match := DEPLOYMENTS_PATH.fullmatch(self.path):
+                    check_signature(self.headers.get(SIGNATURE_HEADER), {"agentId": match[1]})
+                    if match[1] not in agents:
+                        raise ref.Fault(404, "NOT_FOUND", "Agent is not deployed to the Runtime")
+                    self.send_json(200, {"agentId": match[1], "versions": {
+                        v: getattr(a["adapter"], "settings", {}) for v, a in agents[match[1]].items()}})
                 elif match := TASK_PATH.fullmatch(self.path):
                     check_signature(self.headers.get(SIGNATURE_HEADER), {"taskId": match[1]})
                     task = store.get(match[1])
@@ -261,6 +296,12 @@ def make_server(gateway_url, tools_url, key, database_url, port=0, idp_url=None,
         def do_POST(self):
             current.retry_after = None
             try:
+                if self.path == "/v1/deployments":
+                    body = self.read_json()
+                    check_signature(self.headers.get(SIGNATURE_HEADER), body)
+                    deploy(body)
+                    self.send_json(201, {"agentId": body["agentId"], "version": body["version"]})
+                    return
                 if self.path != "/v1/executions":
                     raise ref.Fault(404, "NOT_FOUND", "Unknown path")
                 body = self.read_json()
@@ -269,9 +310,12 @@ def make_server(gateway_url, tools_url, key, database_url, port=0, idp_url=None,
                     raise ref.Fault(422, "VALIDATION_ERROR", "requestKey is required")
                 envelope = body.get("envelope")
                 ref.validate("runtime", envelope)
-                agent = agents.get(envelope["agentId"])
-                if agent is None:
+                versions = agents.get(envelope["agentId"])
+                if versions is None:
                     raise ref.Fault(404, "NOT_FOUND", "Agent is not deployed to the Runtime")
+                agent = versions.get(envelope["agentVersion"])
+                if agent is None:
+                    raise ref.Fault(404, "NOT_FOUND", "Agent version is not deployed to the Runtime")
                 timeout = self.headers.get(TIMEOUT_HEADER)
                 current.deadline = time.monotonic() + int(timeout) / 1000 if timeout and timeout.isdigit() else None
                 current.subject_token = body.get("subjectToken")  # MCP 도구용 토큰 교환에만 쓴다
