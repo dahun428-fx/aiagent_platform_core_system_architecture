@@ -35,7 +35,9 @@ def load_journey(path=JOURNEY):
 # (통과 여부, 한 줄 설명)을 돌려준다.
 def check_gateway(stack, step):
     scenarios = {s["id"]: s for s in run.load_scenarios()}
-    failed = [sid for sid in step["scenarios"] if not run.run_scenario(stack, scenarios[sid])["passed"]]
+    # 정의에 없는 시나리오 이름도 실패로 본다(이름을 잘못 적어 확인을 건너뛰지 않게).
+    failed = [sid for sid in step["scenarios"]
+              if sid not in scenarios or not run.run_scenario(stack, scenarios[sid])["passed"]]
     if failed:
         return False, "실패한 시나리오: " + ", ".join(failed)
     return True, "시나리오 통과: " + ", ".join(step["scenarios"])

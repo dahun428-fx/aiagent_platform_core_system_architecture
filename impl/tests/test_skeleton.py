@@ -75,6 +75,12 @@ class SkeletonRunTests(unittest.TestCase):
         self.assertEqual((gateway["state"], gateway["detail"]), ("red", "고장"))
         self.assertEqual(skeleton.exit_code(results), 1)
 
+    # gateway 단계에 정의되지 않은 시나리오 이름이 있으면 오류로 멈추지 않고 실패로 본다.
+    def test_gateway_check_fails_on_unknown_scenario(self):
+        import skeleton
+        passed, detail = skeleton.check_gateway(None, {"scenarios": ["no-such"]})
+        self.assertEqual((passed, detail), (False, "실패한 시나리오: no-such"))
+
     # 만든 단계가 하나라도 실패하면 종료 코드는 1이다. "아직 없음"만 있으면 0이다.
     def test_exit_code_fails_only_on_built_red_steps(self):
         import skeleton
