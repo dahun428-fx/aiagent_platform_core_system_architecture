@@ -158,8 +158,9 @@ class Stack:
             # 같은 DB를 쓰는 두 번째 도구 경로 worker. 동시 실행 시나리오가 두 worker에 요청을 나눠 보낸다.
             self._start("tool-route-2", "gateway/tool_route.py", "--upstream", tool, "--mcp", mcp, "--guard", guard,
                         "--name", "tool-route-2")
+            self.work = tempfile.mkdtemp(prefix="impl-agents-")  # Runtime이 올라온 패키지를 풀어 두는 폴더
             runtime = self._start("agent-runtime", "runtime/runtime.py", "--gateway", model_route, "--tools", tool_route,
-                                  "--idp", idp, "--mcp", mcp, "--guard", guard)
+                                  "--idp", idp, "--mcp", mcp, "--guard", guard, "--registry", registry, "--work", self.work)
             self._start("platform-api", "platform_api.py", "--runtime", runtime, "--registry", registry, "--idp", idp)
         except Exception:
             self.close()
@@ -192,9 +193,10 @@ class Stack:
         if self.database:
             self.database.close()
             self.database = None
-        if getattr(self, "packages", None):
-            shutil.rmtree(self.packages, ignore_errors=True)
-            self.packages = None
+        for attr in ("packages", "work"):
+            if getattr(self, attr, None):
+                shutil.rmtree(getattr(self, attr), ignore_errors=True)
+                setattr(self, attr, None)
 
     def __exit__(self, *_):
         self.close()

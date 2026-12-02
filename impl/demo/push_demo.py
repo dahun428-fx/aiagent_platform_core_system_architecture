@@ -6,7 +6,8 @@
   3. Registry에 그 버전의 Agent Card가 생겼는지
   4. 같은 버전 다시 push → 409 (덮어쓰기 금지)
   5. 비밀값이 든 복사본 push → 422 (검사에 걸림, 등록 안 됨)
-  6. 정문 API로 호출
+  6. 정문 API로 호출: Runtime이 패키지 저장소에서 받아 별도 프로세스로 띄워 답한다
+  7. 그동안 플랫폼 서비스는 하나도 재시작하지 않았다
 """
 from __future__ import annotations
 
@@ -15,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 IMPL = Path(__file__).resolve().parents[1]
@@ -35,15 +37,17 @@ def push(stack, agent_dir, token):
 def invoke(stack, token, question):
     body = {**load_ref().load("invocation"), "input": {"type": "message", "content": question}}
     url = stack.urls["platform-api"] + "/v1/agents/ai-coach-guide/invocations"
-    return call_json("POST", url, body, {"Authorization": "Bearer " + token}, timeout=15)
+    return call_json("POST", url, body, {"Authorization": "Bearer " + token, "Idempotency-Key": uuid.uuid4().hex}, timeout=15)
 
 
 def show(step, what, status, detail):
-    print(f"{step}. {what:<34} {status}  {detail}")
+    detail = " ".join(str(detail).split())  # 여러 줄이면 한 줄로
+    print(f"{step}. {what:<34} {status}  {detail[:140]}")
 
 
 def main():
     with Stack() as stack, tempfile.TemporaryDirectory() as tmp:
+        pids = {name: proc.pid for name, proc in stack.procs.items()}
         token = client.user_token(stack.urls["idp"], "user-developer")
         show(1, "개발자 토큰(agents.publish)", "OK ", "user-developer")
         out = push(stack, EXAMPLE, token)
@@ -61,6 +65,8 @@ def main():
         show(5, "비밀값이 든 1.0.1 push", out["status"], out["body"].get("detail"))
         status, _, body = invoke(stack, client.user_token(stack.urls["idp"], "user-demo"), "AI코치는 뭐 하는 서비스야?")
         show(6, "정문 API로 호출", status, (body.get("output") or {}).get("content") or body.get("detail"))
+        same = pids == {name: proc.pid for name, proc in stack.procs.items()}
+        show(7, "플랫폼 재시작 없음", "OK " if same else "NO ", f"서비스 {len(pids)}개 프로세스 id 그대로" if same else "재시작됨")
     return 0
 
 

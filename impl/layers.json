@@ -1,15 +1,51 @@
 {
   "_doc": "층(폴더)마다 import 해도 되는 impl 안쪽 모듈. test_layers.py가 코드와 각 층 README의 '## 의존 허용' 절을 이 표와 맞춘다. 조립 파일(stack.py, platform_api.py)과 scenarios·skeleton·demo·tests는 여러 층을 모으는 자리라 검사하지 않는다.",
   "agents": [],
-  "factory": ["common"],
-  "runtime": ["common", "telemetry", "identity"],
-  "gateway": ["common", "telemetry"],
-  "tools": ["telemetry"],
-  "identity": ["common"],
-  "guardrails": ["common", "telemetry"],
-  "observability": ["common"],
-  "evaluation": ["common", "identity", "stack"],
-  "tuning": ["common", "evaluation", "stack"],
-  "devtools": ["common", "evaluation", "identity", "tuning", "skeleton", "stack"],
-  "fakes": ["common"]
+  "factory": [
+    "common"
+  ],
+  "runtime": [
+    "common",
+    "telemetry",
+    "identity",
+    "factory"
+  ],
+  "gateway": [
+    "common",
+    "telemetry"
+  ],
+  "tools": [
+    "telemetry"
+  ],
+  "identity": [
+    "common"
+  ],
+  "guardrails": [
+    "common",
+    "telemetry"
+  ],
+  "observability": [
+    "common"
+  ],
+  "evaluation": [
+    "common",
+    "identity",
+    "stack"
+  ],
+  "tuning": [
+    "common",
+    "evaluation",
+    "stack"
+  ],
+  "devtools": [
+    "common",
+    "evaluation",
+    "identity",
+    "tuning",
+    "skeleton",
+    "stack"
+  ],
+  "fakes": [
+    "common"
+  ]
 }

@@ -90,12 +90,35 @@ class HttpRuntime:
 
 class VersionedAgents(dict):
     """참조 구현 Platform.invoke가 Agent 기록을 꺼낼 때(agents.get), 이번 호출이 고른 버전(current.agent_version)을 담아 준다.
-    참조 구현은 그 버전을 실행 요청(envelope.agentVersion)과 멱등성 키에 쓴다. 버전은 스레드마다라서 동시 호출이 섞이지 않는다."""
+    참조 구현은 그 버전을 실행 요청(envelope.agentVersion)과 멱등성 키에 쓴다. 버전은 스레드마다라서 동시 호출이 섞이지 않는다.
+    push로 올라온 버전이면(U2) 그 버전의 Manifest를 Registry에서 읽어 기록을 만든다(버전마다 도구·scope가 다를 수 있다)."""
+
+    def __init__(self, records, registry_url=None):
+        super().__init__(records)
+        self.registry_url, self.pushed = registry_url, {}
 
     def get(self, agent_id, default=None):
-        record = super().get(agent_id, default)
         version = getattr(current, "agent_version", None)
+        record = self.pushed_record(agent_id, version) if version else None
+        record = record or super().get(agent_id, default)
         return {**record, "version": version} if record and version else record
+
+    # 올라온 패키지의 Manifest로 만든 기록(한 번 읽으면 기억한다). 없거나 Registry에 닿지 않으면 None.
+    def pushed_record(self, agent_id, version):
+        if (agent_id, version) not in self.pushed and self.registry_url:
+            try:
+                status, _, record = call_json("GET", f"{self.registry_url}/v1/packages/{agent_id}/{version}", timeout=2)
+            except (TimeoutError, ConnectionError):
+                return None
+            if status != 200:
+                if status == 404:  # 버전은 바뀌지 않고, 카드만 등록된 버전에는 패키지를 올릴 수 없으므로(409) 없음도 기억한다
+                    self.pushed[(agent_id, version)] = None
+                return None
+            manifest = record["manifest"]
+            self.pushed[(agent_id, version)] = {"id": agent_id, "version": version, "manifest": manifest,
+                                                "classification": manifest["governance"]["classification"],
+                                                "tools": set(manifest["capabilities"]["tools"])}
+        return self.pushed.get((agent_id, version))
 
 
 # Agent 폴더에서 Manifest만 읽어 참조 구현 Platform.invoke가 쓰는 Agent 기록을 만든다(신원 방식, 필요한 scope, 분류, 버전).
@@ -116,11 +139,11 @@ def agent_records(dirs):
 
 # 참조 구현 Platform을 Agent 코드 없이 만든다. Platform()으로 만들면 예제 agent-demo의 코드를 불러오므로 생성자를 거치지 않고,
 # Platform.invoke가 쓰는 속성만 채운다: 감사 기록, Agent 기록(Manifest), Runtime(HTTP), 정책 상태, 멱등성 메모.
-def front_door_platform(runtime_url, key):
+def front_door_platform(runtime_url, key, registry_url=None):
     platform = ref.Platform.__new__(ref.Platform)
     platform.audit, platform.memo = [], {}
     platform.lock = threading.Lock()
-    platform.agents = VersionedAgents(agent_records(agent_dirs()))
+    platform.agents = VersionedAgents(agent_records(agent_dirs()), registry_url)
     platform.runtime = HttpRuntime(runtime_url, key)
     platform.policy_available, platform.data_classification = True, None
     return platform
@@ -204,7 +227,7 @@ def verify_token(jwks, issuer, header):
 # Registry에 등록된 Agent만 호출된다.
 def make_server(runtime_url, registry_url, idp_url, key, database_url, port=0):
     jwks = jwt.PyJWKClient(idp_url + "/.well-known/jwks.json", timeout=2)
-    platform = front_door_platform(runtime_url, key)
+    platform = front_door_platform(runtime_url, key, registry_url)
     store = InvocationStore(database_url)
 
     class Handler(JsonHandler):

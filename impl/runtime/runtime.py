@@ -37,12 +37,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import psycopg  # noqa: E402
 from a2a.types import Task  # noqa: E402
 from google.protobuf.json_format import ParseDict  # noqa: E402
 from psycopg.types.json import Jsonb  # noqa: E402
 
 from identity import client  # noqa: E402
+from sandbox import PackageLoader  # noqa: E402
 import telemetry  # noqa: E402
 from telemetry import GEN_AI, SpanKind  # noqa: E402
 from common import (DATABASE_ENV, KEY_ENV, SEMVER, SIGNATURE_HEADER, TIMEOUT_HEADER, JsonHandler, agent_dirs, current,  # noqa: E402
@@ -212,7 +214,9 @@ class TaskRecord:
 # Runtime 서버를 만든다. Agent 폴더를 모두 불러오고(코드 실행은 여기서만), 모델·도구 호출은 Gateway 서비스로 보낸다.
 # idp_url과 mcp_url이 있으면 MCP 도구(invoice-lookup)를 위임 토큰으로 부를 수 있다.
 # guard_url이 있으면 Agent의 최종 출력을 Guardrails 공통 검사 서비스에 물은 뒤에만 돌려준다(Runtime 집행 지점).
-def make_server(gateway_url, tools_url, key, database_url, port=0, idp_url=None, mcp_url=None, guard_url=None):
+# registry_url과 work_dir가 있으면, 처음 부르는 Agent 버전을 Registry의 패키지 저장소에서 받아 별도 프로세스로 띄운다(U3, 재시작 없음).
+def make_server(gateway_url, tools_url, key, database_url, port=0, idp_url=None, mcp_url=None, guard_url=None,
+                registry_url=None, work_dir=None):
     audit = []
 
     # 감사 기록: 참조 구현 Platform.record와 같은 허용 필드만 남긴다(사용자 입력·출력은 남기지 않음).
@@ -224,6 +228,18 @@ def make_server(gateway_url, tools_url, key, database_url, port=0, idp_url=None,
     for agent_dir in agent_dirs():
         agent = ref.load_agent(agent_dir)
         agents[agent["id"]] = {agent["version"]: agent}
+    loader = PackageLoader(registry_url, work_dir) if registry_url and work_dir else None
+
+    # 실행할 Agent 기록. 처음 부르는 버전이면 올라온 패키지에서 불러온다(같은 버전을 두 번 띄우지 않게 lock 안에서). 없으면 None.
+    def find(agent_id, version):
+        agent = agents.get(agent_id, {}).get(version)
+        if agent is not None or loader is None:
+            return agent
+        with deploy_lock:
+            agent = agents.get(agent_id, {}).get(version)
+            if agent is None and (agent := loader.load(agent_id, version)) is not None:
+                agents.setdefault(agent_id, {})[version] = agent
+        return agent
 
     # 후보 버전 배포: 같은 코드에 설정만 바꾼 Agent(adapter.with_settings)를 새 버전으로 올린다.
     # 설정 키는 지금 설정과 같아야 하고 값은 문자열이다(튜닝이 지시문 같은 값만 바꾸게).
@@ -310,12 +326,10 @@ def make_server(gateway_url, tools_url, key, database_url, port=0, idp_url=None,
                     raise ref.Fault(422, "VALIDATION_ERROR", "requestKey is required")
                 envelope = body.get("envelope")
                 ref.validate("runtime", envelope)
-                versions = agents.get(envelope["agentId"])
-                if versions is None:
-                    raise ref.Fault(404, "NOT_FOUND", "Agent is not deployed to the Runtime")
-                agent = versions.get(envelope["agentVersion"])
+                agent = find(envelope["agentId"], envelope["agentVersion"])
                 if agent is None:
-                    raise ref.Fault(404, "NOT_FOUND", "Agent version is not deployed to the Runtime")
+                    detail = "Agent version is not deployed" if envelope["agentId"] in agents else "Agent is not deployed"
+                    raise ref.Fault(404, "NOT_FOUND", detail + " to the Runtime")
                 timeout = self.headers.get(TIMEOUT_HEADER)
                 current.deadline = time.monotonic() + int(timeout) / 1000 if timeout and timeout.isdigit() else None
                 current.subject_token = body.get("subjectToken")  # MCP 도구용 토큰 교환에만 쓴다
@@ -361,11 +375,14 @@ if __name__ == "__main__":
     parser.add_argument("--idp", help="위임 토큰을 받을 IdP")
     parser.add_argument("--mcp", help="MCP 도구를 둔 MCP 서버의 엔드포인트")
     parser.add_argument("--guard", help="Guardrails 공통 검사 서비스")
+    parser.add_argument("--registry", help="올라온 Agent 패키지를 받을 Agent Factory Registry")
+    parser.add_argument("--work", help="올라온 Agent 패키지를 풀어 둘 폴더")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
     for name in (KEY_ENV, DATABASE_ENV):
         if not os.environ.get(name):
             sys.exit(f"{name} is required")
-    server = make_server(args.gateway, args.tools, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port, args.idp, args.mcp, args.guard)
+    server = make_server(args.gateway, args.tools, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port, args.idp, args.mcp, args.guard,
+                         args.registry, args.work)
     print(server.server_address[1], flush=True)
     server.serve_forever()
