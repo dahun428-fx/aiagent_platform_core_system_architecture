@@ -24,7 +24,7 @@
 | OWASP MCP Top 10 | 현재판 | 도구 쪽 검사 항목 | 아직 (K6 도구 지점 규칙은 Agentic 번호 ASI01로 태그) |
 | OpenTelemetry GenAI 시맨틱 규약 | 시맨틱 규약 1.44.0 (`opentelemetry-semantic-conventions` 0.66b2) | K7 span 이름(`invoke_agent {Agent}`, `execute_tool {도구}`, `chat {모델}`)과 `gen_ai.operation.name`·`gen_ai.provider.name`·`gen_ai.agent.name`·`gen_ai.tool.name`·`gen_ai.usage.*` | 적용됨 (K7) |
 | OTLP/HTTP, OpenTelemetry SDK | OTLP 1.x protobuf, SDK 1.45.2 | K7 서비스 → 로컬 수집기 `POST /v1/traces`, `traceparent` 헤더로 구간마다 부모 span 전달 | 적용됨 (K7) |
-| evaluation.schema.json | 이 저장소 계약 | K8 평가 결과 형식 (표준 없음, 업계 권장: 결과 채점, code grader 우선, k회 시행) | K8에서 |
+| evaluation.schema.json | 이 저장소 계약 | K8 평가 결과 형식 (표준 없음, 업계 권장: 결과 채점, code grader 우선, k회 시행 pass^k) | 적용됨 (K8, `impl/evaluation/`) |
 
 Platform APIs(K2)와 Agent Tuning(K9)은 공통 표준이 없다. K2는 오류(RFC 9457)·trace(W3C)·멱등성 키 형식만 표준을 따르고, 관리형 서비스들의 공통 리소스 모델(agent, version, session, invocation)을 따라 자체 설계하고, K9는 새 버전을 A2A Agent Card 버전으로 등록한다.
 
