@@ -16,6 +16,10 @@ import json
 import sys
 from pathlib import Path
 
+# -I는 PYTHON* 환경 변수(PYTHONIOENCODING 포함)를 무시한다. Windows 파이프의 기본 인코딩은 로캘(cp1252 등)이라
+# 한국어가 든 메시지에서 깨지므로, 통신 스트림을 직접 UTF-8로 맞춘다(Runtime 쪽도 UTF-8로 읽고 쓴다).
+for stream in (sys.stdin, sys.stdout, sys.stderr):
+    stream.reconfigure(encoding="utf-8")
 PROTOCOL_OUT, PROTOCOL_IN = sys.stdout, sys.stdin
 sys.stdout = sys.stderr  # Agent의 print는 표준 오류로
 
