@@ -31,6 +31,11 @@ KB_TOOL = {"toolId": "kb-search", "version": "1.0.0", "protocol": "rest-openapi"
            "outputSchema": "https://agent.example.invalid/contracts/tool-output.schema.json",
            "allowedScopes": ["tools.read"], "kind": "retrieval"}
 
+# 모델 경로 뒤 upstream: 서비스 이름·스크립트, 모델 경로에 줄 인자(span 모델 이름, upstream 대기 상한)
+MODELS = {"fake": ("fake-model", "fakes/fake_model.py"), "claude": ("claude-model", "gateway/claude_upstream.py")}
+MODEL_ROUTE_ARGS = {"fake": (), "claude": ("--model", "claude-opus-5-5", "--timeout-s", "60")}
+MODEL_CREDENTIAL_PREFIX = "ANTHROPIC_"
+
 
 # PostgreSQL 실행 파일(initdb, pg_ctl)이 있는 폴더를 찾는다. PATH → PGBIN(GitHub Windows 러너) → 흔한 설치 위치 순서.
 def postgres_bin():
@@ -96,7 +101,11 @@ class TempPostgres:
 class Stack:
     """with 문으로 쓴다. 들어갈 때 서비스들을 띄우고, 나올 때 모두 끈다. 주소는 self.urls 에 이름별로 담긴다."""
 
-    def __init__(self):
+    # model: "fake"(기본, CI·시나리오) 또는 "claude"(make live: 실제 모델, ANTHROPIC_API_KEY 필요)
+    def __init__(self, model="fake"):
+        if model not in MODELS:
+            raise ValueError(f"model must be one of {sorted(MODELS)}")
+        self.model = model
         self.procs = {}  # 서비스 이름 → 프로세스
         self.commands = {}  # 서비스 이름 → (스크립트, 인자). 재시작할 때 같은 명령을 다시 쓴다.
         self.urls = {}
@@ -108,7 +117,9 @@ class Stack:
     def _start(self, name, script, *args):
         # stderr는 파이프가 아닌 파일로 보낸다: 아무도 읽지 않는 파이프는 traceback이 약 64KB 쌓이면 가득 차서 서비스가 멈춘다.
         err = tempfile.TemporaryFile("w+", encoding="utf-8")
-        env = {**os.environ, KEY_ENV: self.internal_key, DATABASE_ENV: self.database_url or "",
+        # 모델 자격 증명(ANTHROPIC_*)은 실제 모델 어댑터에만 넘긴다. Runtime·Agent·다른 서비스에는 없다.
+        env = {k: v for k, v in os.environ.items() if name == "claude-model" or not k.startswith(MODEL_CREDENTIAL_PREFIX)}
+        env = {**env, KEY_ENV: self.internal_key, DATABASE_ENV: self.database_url or "",
                OTLP_ENV: self.urls.get("otel-collector", "")}  # 수집기를 먼저 띄우므로 나머지 서비스는 span을 그리로 보낸다
         proc = subprocess.Popen([sys.executable, str(HERE / script), *args], stdout=subprocess.PIPE,
                                 stderr=err, text=True, encoding="utf-8", env=env)
@@ -146,9 +157,10 @@ class Stack:
             idp = self._start("idp", "identity/idp.py")
             mcp = self._start("invoice-mcp", "tools/invoice_mcp.py", "--idp", idp) + "/mcp"
             guard = self._start("guardrails", "guardrails/guard.py")
-            model = self._start("fake-model", "fakes/fake_model.py")
+            model = self._start(*MODELS[self.model])
             tool = self._start("fake-tool", "fakes/fake_tool.py")
-            model_route = self._start("model-route", "gateway/model_route.py", "--upstream", model, "--guard", guard)
+            model_route = self._start("model-route", "gateway/model_route.py", "--upstream", model, "--guard", guard,
+                                      *MODEL_ROUTE_ARGS[self.model])
             tool_route = self._start("tool-route", "gateway/tool_route.py", "--upstream", tool, "--mcp", mcp, "--guard", guard)
             # 같은 DB를 쓰는 두 번째 도구 경로 worker. 동시 실행 시나리오가 두 worker에 요청을 나눠 보낸다.
             self._start("tool-route-2", "gateway/tool_route.py", "--upstream", tool, "--mcp", mcp, "--guard", guard,
@@ -212,7 +224,7 @@ class Stack:
 
 # make stack: 스택을 띄우고 서비스별 주소를 출력한 뒤 Ctrl-C를 기다린다.
 if __name__ == "__main__":
-    with Stack() as stack:
+    with Stack(model=sys.argv[1] if len(sys.argv) > 1 else "fake") as stack:
         for name, url in stack.urls.items():
             print(f"{name:14} {url}", flush=True)
         print("Ctrl-C to stop", flush=True)

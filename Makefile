@@ -1,7 +1,7 @@
 # `make setup`으로 만든 .venv/bin/python 이 있으면 그것을, 없으면 python3 을 쓴다. PYTHON=... 으로 바꿀 수 있다.
 PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 
-.PHONY: setup scenarios skeleton eval tune devtools demo push-demo stack test-impl db
+.PHONY: setup scenarios skeleton eval tune devtools demo push-demo live stack test-impl db
 
 # .venv 를 만들고 Python 의존성(jsonschema 등)을 설치한다.
 # uv 가 있으면 uv 를 쓴다. 없으면 venv 와 ensurepip 를 따로 실행해서, pip 설치가 실패할 때 실제 오류가 보이게 한다.
@@ -41,6 +41,11 @@ demo:
 # 로컬 스택에서 예제 Agent(examples/agents/ai-coach-guide)를 agentctl push로 올리고, 검사·등록·거부·호출 결과를 단계별로 출력한다.
 push-demo:
 	$(PYTHON) impl/demo/push_demo.py
+
+# 실제 모델(Claude)로 스택을 띄우고 예제 Agent를 push한 뒤 질문 하나에 답을 받는다. ANTHROPIC_API_KEY가 필요하고 요금이 든다.
+# 질문 바꾸기: make live Q="AI코치는 누가 써?"  키는 Agent Gateway의 Claude upstream 프로세스에만 넘어간다.
+live:
+	$(PYTHON) impl/demo/live_demo.py "$(Q)"
 
 # 로컬 스택(가짜 모델·도구, Agent Gateway 모델·도구 경로, Platform APIs)을 띄운 채로 둔다.
 stack:

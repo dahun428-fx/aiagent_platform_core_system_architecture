@@ -8,7 +8,7 @@ GET  /_audit                 이 프로세스가 남긴 감사 기록 (로컬 �
 POST /_reset                 circuit breaker와 rate limit 상태를 처음으로 되돌린다 (로컬 시나리오 확인용, 시나리오마다 호출)
 GET  /health/ready           기동 확인
 
-upstream 은 --upstream 으로 받은 가짜 모델 서버다. 권한 검사와 라우팅은 참조 구현을 그대로 쓰고,
+upstream 은 --upstream 으로 받은 가짜 모델 서버, 또는 실제 모델 어댑터(claude_upstream.py, make live)다. 권한 검사와 라우팅은 참조 구현을 그대로 쓰고,
 서명 키는 환경 변수 IMPL_INTERNAL_KEY 로 받는다(stack.py가 실행마다 새로 만든다).
 
 upstream 실패는 계약 0.2.0(ADR-038)대로 나눈다: 시간 초과 504, 연결 실패 503, 5xx·깨진 응답 502.
@@ -50,19 +50,21 @@ FIRST_BACKOFF_S = 0.05  # 두 번째 시도 전 대기. 그다음은 두 배(0.0
 
 # Request-Timeout-Ms 헤더 값을 초 단위 대기 시간으로 바꾼다. 없으면 자체 상한, 있으면 둘 중 짧은 쪽.
 # 계약상 1 이상의 정수다. 그 밖의 값은 422로 거부한다.
-def upstream_budget(header):
+def upstream_budget(header, limit=UPSTREAM_TIMEOUT_S):
     if header is None:
-        return UPSTREAM_TIMEOUT_S
+        return limit
     if not (header.isascii() and header.isdigit()) or int(header) < 1:
         raise ref.Fault(422, "VALIDATION_ERROR", TIMEOUT_HEADER + " must be a positive integer")
-    return min(int(header) / 1000, UPSTREAM_TIMEOUT_S)
+    return min(int(header) / 1000, limit)
 
 
 class ModelRoute:
     """모델 경로의 실제 처리 로직. HTTP 처리와 분리해 두어 테스트에서 바로 부를 수 있다."""
 
-    def __init__(self, upstream, key, guard_url=None):
+    def __init__(self, upstream, key, guard_url=None, model=STUB_MODEL, timeout_s=UPSTREAM_TIMEOUT_S):
         self.upstream = upstream.rstrip("/")
+        self.model = model  # upstream 모델 이름(span 이름 chat {모델}과 gen_ai.request.model)
+        self.timeout_s = timeout_s  # upstream을 기다리는 자체 상한. 실제 모델은 가짜 모델보다 길게 준다
         self.key = key  # Platform과 공유하는 서명 키
         self.guard_url = guard_url  # Guardrails 공통 검사 서비스(모델 집행 지점)
         self.audit = []  # 감사 기록. 여러 요청 스레드가 동시에 쓰므로 lock으로 보호한다.
@@ -82,8 +84,8 @@ class ModelRoute:
     # 모델 호출 한 번을 OTel span(GenAI 규약 chat, CLIENT: 이 경로가 모델을 부르는 쪽)으로 감싼다.
     # 부모는 헤더의 traceparent(Runtime의 invoke_agent span). provider·token 수는 결과에서 붙인다(프롬프트 내용은 넣지 않는다).
     def invoke(self, body, key, traceparent, signature, timeout_header=None):
-        with telemetry.span("chat " + STUB_MODEL, traceparent, SpanKind.CLIENT,
-                            {GEN_AI.GEN_AI_OPERATION_NAME: "chat", GEN_AI.GEN_AI_REQUEST_MODEL: STUB_MODEL}) as span:
+        with telemetry.span("chat " + self.model, traceparent, SpanKind.CLIENT,
+                            {GEN_AI.GEN_AI_OPERATION_NAME: "chat", GEN_AI.GEN_AI_REQUEST_MODEL: self.model}) as span:
             result = self.handle(body, key, traceparent, signature, timeout_header)
             span.set_attributes({GEN_AI.GEN_AI_PROVIDER_NAME: result["provider"],
                                  GEN_AI.GEN_AI_USAGE_INPUT_TOKENS: result["usage"]["inputTokens"],
@@ -101,7 +103,7 @@ class ModelRoute:
         # shortcut: 키를 필수로 받지만 저장하지 않아서, 재시도하면 모델이 다시 호출된다. S5에서 effect ledger를 붙인다.
         if not key or not key.strip():
             raise ref.Fault(422, "VALIDATION_ERROR", "Idempotency-Key is required")
-        budget = upstream_budget(timeout_header)
+        budget = upstream_budget(timeout_header, self.timeout_s)
         # 2) 헤더와 본문의 trace id가 다르면 추적이 갈라지므로 거부한다(부모 span id는 구간마다 다르다).
         if traceparent is not None and not same_trace(traceparent, body["traceparent"]):
             raise ref.Fault(422, "VALIDATION_ERROR", "traceparent header and body differ")
@@ -241,8 +243,8 @@ class RateLimiter:
 
 
 # HTTP 서버를 만든다. port 0이면 OS가 빈 포트를 골라 준다.
-def make_server(upstream, key, port=0, guard_url=None):
-    route = ModelRoute(upstream, key, guard_url)
+def make_server(upstream, key, port=0, guard_url=None, model=STUB_MODEL, timeout_s=UPSTREAM_TIMEOUT_S):
+    route = ModelRoute(upstream, key, guard_url, model, timeout_s)
 
     class Handler(JsonHandler):
         # GET: 기동 확인과 감사 기록 조회만 있다.
@@ -288,10 +290,12 @@ if __name__ == "__main__":
     parser.add_argument("--upstream", required=True)
     parser.add_argument("--guard", help="Guardrails 공통 검사 서비스")
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--model", default=STUB_MODEL, help="upstream 모델 이름(span용)")
+    parser.add_argument("--timeout-s", type=float, default=UPSTREAM_TIMEOUT_S, help="upstream을 기다리는 자체 상한(초)")
     args = parser.parse_args()
     # 키가 없으면 서명을 확인할 수 없으므로 아예 뜨지 않는다.
     if not os.environ.get(KEY_ENV):
         sys.exit(f"{KEY_ENV} is required")
-    server = make_server(args.upstream, os.environ[KEY_ENV], args.port, args.guard)
+    server = make_server(args.upstream, os.environ[KEY_ENV], args.port, args.guard, args.model, args.timeout_s)
     print(server.server_address[1], flush=True)
     server.serve_forever()

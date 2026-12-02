@@ -24,6 +24,7 @@ AI Agent Platform Core System의 정의 문서(가이드 포털)와 그 구현 �
 | 계약·포털 테스트 | `python -m unittest discover -s tests -v` |
 | 관통 시나리오 10단계 | `make skeleton` |
 | Agent 올리기 흐름 | `make push-demo` (예제 `examples/agents/ai-coach-guide`) |
+| 실제 모델로 묻기 | `ANTHROPIC_API_KEY=... make live Q="질문"` (요금이 든다. CI·테스트는 부르지 않는다) |
 | 장애 시나리오 표 | `make scenarios` |
 | 포털 다시 만들기 | `python scripts/build_portal.py --write` (docs를 바꿨으면 결과도 커밋) |
 | 용어 검사 | `python scripts/check_terms.py` |
@@ -57,7 +58,7 @@ Agent Platform APIs(정문)는 `impl/platform_api.py`, 로컬 스택 조립은 `
 
 - **TDD.** 실패하는 테스트(또는 시나리오)를 먼저 커밋하고, 구현은 다음 커밋에 한다.
 - **계약은 표준, 엔진은 교체 가능.** 헤더·토큰·span 이름·오류 본문은 [`impl/STANDARDS.md`](impl/STANDARDS.md)의 고정 버전을 따른다. 버전을 올리면 그 파일과 시나리오를 같은 PR에서 바꾼다.
-- **키는 Gateway에만.** Agent 코드(`impl/agents/`)는 플랫폼 모듈을 import 하지 않고 Runtime이 넘기는 `ctx`로만 모델·도구를 부른다. 모델 API 키는 Gateway 모델 경로 프로세스의 환경 변수에만 둔다.
+- **키는 Gateway에만.** Agent 코드(`impl/agents/`)는 플랫폼 모듈을 import 하지 않고 Runtime이 넘기는 `ctx`로만 모델·도구를 부른다. 모델 API 키는 Gateway의 Claude upstream 프로세스(`impl/gateway/claude_upstream.py`) 환경 변수에만 둔다. stack.py가 `ANTHROPIC_*`를 그 프로세스에만 넘긴다.
 - **CI는 가짜 모델.** 실제 모델 호출은 로컬에서 명시적으로 켤 때만 한다. 테스트가 네트워크나 키에 의존하면 안 된다.
 - **비밀값 금지.** 키·토큰·비밀번호를 코드, 테스트 데이터, 문서, 커밋에 넣지 않는다.
 - **새 의존성은 버전 고정.** `requirements-dev.txt`에 정확한 버전으로 넣고 PR 본문에 이유를 적는다.

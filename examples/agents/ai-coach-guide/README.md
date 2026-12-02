@@ -18,7 +18,7 @@ python impl/factory/agentctl.py push examples/agents/ai-coach-guide --platform <
 
 플랫폼은 패키지를 검사(파일 구성, Manifest·Agent Card 형식, 이름·버전 일치, 요청한 도구, 비밀값)한 뒤 패키지 저장소에 넣고 Registry에 새 버전으로 등록한다. 같은 버전은 다시 올릴 수 없으므로 고치면 두 파일의 `version`을 함께 올린다.
 
-로컬에서 한 번에 보기: `make push-demo`.
+로컬에서 한 번에 보기: `make push-demo`(가짜 모델). 실제 모델로 답 받기: `ANTHROPIC_API_KEY=... make live Q="질문"`.
 
 ## 지킬 것
 
