@@ -2,6 +2,8 @@
 
 GET  /v1/agents/<id>                               등록된 Agent의 Agent Card(Registry 최신 버전), 없으면 404
 POST /v1/agents/<id>/invocations                   호출. 등록되지 않은 Agent면 404, Registry에 닿지 않으면 503
+                                                   Agent-Version 헤더로 버전을 고른다(없으면 Registry 최신 버전). 등록되지 않은
+                                                   후보 버전은 agents.evaluate scope가 있어야 부른다(평가 하네스, K9). 아니면 404
 GET  /v1/agents/<id>/invocations/<invocationId>    저장된 호출 결과(PostgreSQL 표 invocations)
 인증은 IdP stub(impl/identity/idp.py)이 발급한 RFC 9068 JWT를 JWKS로 검증한다(없거나 틀리면 401, tenant가 다르면 403).
 오류는 RFC 9457 Problem Details, trace는 W3C traceparent(없으면 새로 만들어 응답 헤더로 돌려줌).
@@ -31,8 +33,8 @@ import telemetry  # noqa: E402
 from telemetry import SpanKind  # noqa: E402
 from psycopg.types.json import Jsonb  # noqa: E402
 
-from common import (ANSWER_MARGIN_S, DATABASE_ENV, KEY_ENV, TIMEOUT_HEADER, JsonHandler, agent_dirs, call_json,  # noqa: E402
-                    current, keep_retry_after, load_ref, post_signed, serve)
+from common import (ANSWER_MARGIN_S, DATABASE_ENV, KEY_ENV, SEMVER, TIMEOUT_HEADER, VERSION_HEADER, JsonHandler, agent_dirs,  # noqa: E402
+                    call_json, current, keep_retry_after, load_ref, post_signed, serve)
 
 ref = load_ref()
 ID = r"[a-z][a-z0-9.-]{1,63}"  # Agent 이름(Registry와 같은 규칙)
@@ -43,6 +45,7 @@ RESULT_PATH = re.compile(f"/v1/agents/({ID})/invocations/(inv-[0-9a-f]{{32}})")
 PLATFORM_AUDIENCE = "agent-platform"  # 정문 API가 받는 토큰의 대상(aud)
 REF_TOKEN = "Bearer mock-user"  # 참조 구현 Platform.invoke가 받는 고정 토큰(정문 밖으로 나가지 않음)
 REGISTRY_WAIT_S = 2.0  # Registry 확인을 기다리는 상한(초). 로컬 스켈레톤용 값이다.
+EVALUATE_SCOPE = "agents.evaluate"  # 등록 전 후보 버전을 Agent-Version 헤더로 부를 수 있는 scope(평가 하네스)
 
 
 # 앱이 보낸 Request-Timeout-Ms 헤더 값을 ms 정수로 읽는다. 없거나 1 이상의 정수가 아니면 None(정문 API가 422로 거부한다).
@@ -81,6 +84,16 @@ class HttpRuntime:
         raise ref.Fault(502, "UPSTREAM_ERROR", "Agent Runtime failed")
 
 
+class VersionedAgents(dict):
+    """참조 구현 Platform.invoke가 Agent 기록을 꺼낼 때(agents.get), 이번 호출이 고른 버전(current.agent_version)을 담아 준다.
+    참조 구현은 그 버전을 실행 요청(envelope.agentVersion)과 멱등성 키에 쓴다. 버전은 스레드마다라서 동시 호출이 섞이지 않는다."""
+
+    def get(self, agent_id, default=None):
+        record = super().get(agent_id, default)
+        version = getattr(current, "agent_version", None)
+        return {**record, "version": version} if record and version else record
+
+
 # Agent 폴더에서 Manifest만 읽어 참조 구현 Platform.invoke가 쓰는 Agent 기록을 만든다(신원 방식, 필요한 scope, 분류, 버전).
 # Agent 코드(entrypoint)는 불러오지 않는다. 코드는 Runtime 프로세스에서만 돈다.
 def agent_records(dirs):
@@ -103,7 +116,7 @@ def front_door_platform(runtime_url, key):
     platform = ref.Platform.__new__(ref.Platform)
     platform.audit, platform.memo = [], {}
     platform.lock = threading.Lock()
-    platform.agents = agent_records(agent_dirs())
+    platform.agents = VersionedAgents(agent_records(agent_dirs()))
     platform.runtime = HttpRuntime(runtime_url, key)
     platform.policy_available, platform.data_classification = True, None
     return platform
@@ -135,17 +148,18 @@ class InvocationStore:
         return row[0] if row else None
 
 
-# Registry에서 그 Agent의 최신 Agent Card를 읽는다. 등록되지 않았으면 404, Registry에 닿지 않으면 503(등록 여부를 모르므로 호출하지 않음).
+# Registry에서 그 Agent의 최신 Agent Card(version이 있으면 그 버전의 카드)를 읽는다. 등록되지 않았으면 404, Registry에 닿지 않으면 503(등록 여부를 모르므로 호출하지 않음).
 # Registry는 최대 2초(REGISTRY_WAIT_S) 기다리되, 이번 호출의 deadline(current.deadline)이 더 이르면 그때까지만 기다린다.
 # 기다리다 끝났을 때: deadline 때문에 끊었으면 앱의 시간이 다 된 것이라 504, 2초 상한에 걸렸으면 Registry 장애라 503.
-def registered_card(registry_url, agent_id, traceparent):
+def registered_card(registry_url, agent_id, traceparent, version=None):
     deadline = getattr(current, "deadline", None)
     left = None if deadline is None else deadline - time.monotonic()
     if left is not None and left <= 0:
         raise ref.Fault(504, "UPSTREAM_TIMEOUT", "Invocation deadline exceeded")
     deadline_bound = left is not None and left < REGISTRY_WAIT_S
     try:
-        status, _, card = call_json("GET", f"{registry_url}/v1/agents/{agent_id}", None,
+        path = f"/v1/agents/{agent_id}" + (f"/versions/{version}" if version else "")
+        status, _, card = call_json("GET", registry_url + path, None,
                                     {"traceparent": traceparent} if traceparent else None,
                                     timeout=left if deadline_bound else REGISTRY_WAIT_S)
     except TimeoutError:
@@ -155,7 +169,7 @@ def registered_card(registry_url, agent_id, traceparent):
     except ConnectionError:
         raise ref.Fault(503, "UPSTREAM_UNAVAILABLE", "Agent Registry unreachable") from None
     if status == 404:
-        raise ref.Fault(404, "NOT_FOUND", "Agent is not registered")
+        raise ref.Fault(404, "NOT_FOUND", "Agent version is not registered" if version else "Agent is not registered")
     if status != 200:
         raise ref.Fault(502, "UPSTREAM_ERROR", "Agent Registry failed")
     return card
@@ -239,6 +253,22 @@ def make_server(runtime_url, registry_url, idp_url, key, database_url, port=0):
                 self.post()
                 span.set_attribute("http.response.status_code", self.status_sent)
 
+        # 이번 호출에서 실행할 Agent 버전을 고른다. Agent-Version 헤더가 없으면 Registry의 최신 버전이다(튜닝으로 등록된 새 버전이
+        # 바로 기본이 된다). 헤더가 있으면 그 버전이 등록돼 있어야 하고, 등록되지 않은 후보는 agents.evaluate scope가 있을 때만 부른다.
+        def choose_version(self, agent_id, claims, trace):
+            version = self.headers.get(VERSION_HEADER)
+            if version is None:
+                return registered_card(registry_url, agent_id, trace)["version"]
+            if not SEMVER.fullmatch(version):
+                raise ref.Fault(422, "VALIDATION_ERROR", "Agent-Version must be SemVer MAJOR.MINOR.PATCH")
+            try:
+                registered_card(registry_url, agent_id, trace, version)
+            except ref.Fault as exc:
+                if exc.status != 404 or EVALUATE_SCOPE not in claims.get("scope", "").split():
+                    raise
+                registered_card(registry_url, agent_id, trace)  # 후보라도 Agent 자체는 등록돼 있어야 한다
+            return version
+
         # POST /v1/agents/<id>/invocations: 등록된 Agent인지 Registry에 확인한 뒤 호출하고, 결과를 저장해 돌려준다.
         # deadline은 본문의 execution.timeoutMs와 Request-Timeout-Ms 헤더 중 짧은 쪽이고, 요청이 들어온 순간부터 잰다.
         def post(self):
@@ -266,10 +296,10 @@ def make_server(runtime_url, registry_url, idp_url, key, database_url, port=0):
                 # 시계는 Registry 확인 전에 켠다. Registry에 걸린 시간도 앱이 준 시간에 들어간다.
                 current.deadline = deadline_for(body, timeout_header)
                 try:
-                    registered_card(registry_url, match[1], trace)
+                    current.agent_version = self.choose_version(match[1], claims, trace)
                     result = platform.invoke(match[1], body, REF_TOKEN, self.headers.get("Idempotency-Key"), trace)
                 finally:
-                    current.deadline = None
+                    current.deadline = current.agent_version = None
                 store.save(match[1], result)
                 self.send_json(200, result, headers={"traceparent": result["traceparent"]})
             except ref.Fault as exc:

@@ -16,7 +16,7 @@ import run  # noqa: E402
 # 관통 시나리오의 단계 순서. 섹션 K1~K9가 하나씩 채운다(Gateway 단계는 S0~S6b로 이미 있다).
 STEPS = ["register", "token", "invoke", "run", "gateway", "tool", "guard", "trace", "evaluate", "tune"]
 # 지금까지 만든 단계. 섹션이 끝날 때마다 하나씩 늘어난다.
-BUILT = {"register", "token", "invoke", "run", "gateway", "tool", "guard", "trace", "evaluate"}
+BUILT = set(STEPS)  # K9로 10단계를 모두 만들었다
 # OWASP Top 10 for Agentic Applications 2026의 위험 번호
 OWASP_IDS = {f"ASI{n:02d}" for n in range(1, 11)}
 
@@ -426,6 +426,60 @@ class SkeletonRunTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertFalse(passed)
 
+    # tune 단계는 등록하지 않은 튜닝, Registry 최신 버전이 바뀌지 않은 등록, v1보다 낫지 않은 평가, 여전히 옛 버전으로 가는 호출을
+    # 통과시키지 않는다. 평가·튜닝 실행은 정해 둔 결과로 바꾸고, Registry와 정문 API 자리에는 가짜 서버를 둔다.
+    def test_tune_check_catches_each_broken_tuning(self):
+        import threading
+        from common import JsonHandler, serve
+        from evaluation import evaluate
+        from tuning import tune
+        import skeleton
+        from identity import idp
+        issuer = idp.make_server(0)
+        threading.Thread(target=issuer.serve_forever, daemon=True).start()
+        self.addCleanup(issuer.server_close)
+        self.addCleanup(issuer.shutdown)
+        baseline = {"evaluation": {"agentVersion": "1.0.0", "score": 0.4}, "cases": [], "failures": {}}
+        good = {"registered": "1.1.0", "candidate": {"version": "1.1.0"}, "gate": {"passed": True, "reason": "ok"}}
+        better = [{"agentVersion": "1.1.0", "score": 1.0, "passed": True}]
+        broken = {"nothing registered": ({**good, "registered": None, "gate": {"passed": False, "reason": "x"}}, "1.1.0", better, "1.1.0"),
+                  "registry not updated": (good, "1.0.0", better, "1.1.0"),
+                  "not better than v1": (good, "1.1.0", [{"agentVersion": "1.1.0", "score": 0.4, "passed": False}], "1.1.0"),
+                  # 기준은 넘었다고 저장됐지만 점수가 v1과 같다: 나아진 것이 아니다
+                  "passed but same score as v1": (good, "1.1.0", [{"agentVersion": "1.1.0", "score": 0.4, "passed": True}], "1.1.0"),
+                  "calls still run v1": (good, "1.1.0", better, "1.0.0")}
+        for label, (outcome, latest, saved, ran) in broken.items():
+
+            class FakeRegistry(JsonHandler):
+                # 최신 카드는 latest 버전, 평가 결과 목록은 saved
+                def do_GET(self):
+                    self.send_json(200, saved if self.path.endswith("/evaluations") else {"name": "invoice-summary", "version": latest})
+
+            class FakePlatform(JsonHandler):
+                # 기본 호출은 ran 버전으로 실행된 것처럼 답한다
+                def do_POST(self):
+                    self.read_json()
+                    self.send_json(200, {"invocationId": "inv-1", "agentVersion": ran, "status": "succeeded",
+                                         "output": {"type": "message", "content": "ok"}})
+
+            servers = [serve(FakeRegistry, 0), serve(FakePlatform, 0)]
+            for server in servers:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                urls = {"agent-registry": f"http://127.0.0.1:{servers[0].server_address[1]}",
+                        "platform-api": f"http://127.0.0.1:{servers[1].server_address[1]}",
+                        "idp": f"http://127.0.0.1:{issuer.server_address[1]}"}
+                stack = type("FakeStack", (), {"urls": urls, "internal_key": "k"})
+                with mock.patch.object(evaluate, "evaluate", return_value=baseline), \
+                        mock.patch.object(tune, "tune", return_value=outcome):
+                    passed, _ = skeleton.check_tune(stack, {"id": "tune"})
+            finally:
+                for server in servers:
+                    server.shutdown()
+                    server.server_close()
+            with self.subTest(label):
+                self.assertFalse(passed)
+
     # token 단계는 사용자 scope보다 넓은 위임을 내주는 IdP를 통과시키지 않는다.
     # 실제 IdP stub을 띄우고, 교환 요청의 scope를 몰래 좁혀 언제나 성공하게 바꾼 클라이언트로 확인 함수만 본다.
     def test_token_check_fails_when_wider_scope_is_granted(self):
@@ -482,6 +536,7 @@ class SkeletonRunTests(unittest.TestCase):
                                                   "guard": lambda stack, step: (True, "정상"),
                                                   "trace": lambda stack, step: (True, "정상"),
                                                   "evaluate": lambda stack, step: (True, "정상"),
+                                                  "tune": lambda stack, step: (True, "정상"),
                                                   "gateway": lambda stack, step: (False, "고장")}):
             results = skeleton.run_journey()
         gateway = next(r for r in results if r["id"] == "gateway")

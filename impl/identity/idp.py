@@ -36,7 +36,9 @@ AGENT_NAME = re.compile(r"[a-z][a-z0-9.-]{1,63}")
 # shortcut: 사용자 디렉터리 대신 정해 둔 사용자. scope는 공백으로 구분(RFC 6749).
 USERS = {"user-demo": {"tenant_id": "tenant-demo", "scope": "agents.invoke models.invoke tools.read"},
          "user-other": {"tenant_id": "tenant-other", "scope": "agents.invoke models.invoke tools.read"},
-         "user-viewer": {"tenant_id": "tenant-demo", "scope": "models.invoke"}}  # Agent 호출 권한이 없는 사용자
+         "user-viewer": {"tenant_id": "tenant-demo", "scope": "models.invoke"},  # Agent 호출 권한이 없는 사용자
+         # 평가 하네스 계정: 등록 전 후보 버전을 Agent-Version 헤더로 부를 수 있다(agents.evaluate)
+         "user-evaluator": {"tenant_id": "tenant-demo", "scope": "agents.invoke agents.evaluate models.invoke tools.read"}}
 
 
 class OAuthError(Exception):

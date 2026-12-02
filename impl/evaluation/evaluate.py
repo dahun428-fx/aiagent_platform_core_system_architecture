@@ -27,7 +27,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from common import call_json, load_ref  # noqa: E402
+from common import VERSION_HEADER, call_json, load_ref  # noqa: E402
 from identity import client  # noqa: E402
 
 ref = load_ref()
@@ -37,6 +37,7 @@ TRACE_WAIT_S = 5  # 시행마다 span을 기다리는 최대 시간(초). span�
 SETTLE_S = 0.3  # 필요한 span이 다 온 뒤 늦게 오는 span을 한 번 더 기다리는 시간(초). 배치 주기(0.1초)의 몇 배
 RATE_RETRIES = 3  # 호출 한도(429)에 걸렸을 때 다시 보내는 최대 횟수
 BLOCKED = "Blocked by guardrail: "  # Guardrails가 막은 403의 detail 앞부분
+EVALUATOR = "user-evaluator"  # 평가 하네스 계정. 등록 전 후보 버전도 부를 수 있다(agents.evaluate)
 
 
 # golden dataset을 읽는다.
@@ -99,31 +100,36 @@ def read_spans(urls, trace_id, tool=None):
     return read()
 
 
-# 과제 하나를 한 번 시행한다: 정문 API로 부르고, 그 trace를 읽어 채점한다. (실패 분류 또는 None, trace id)
+# 과제 하나를 한 번 시행한다: 정문 API로 부르고(version이 있으면 Agent-Version 헤더로 그 버전을), 그 trace를 읽어 채점한다.
+# (실패 분류 또는 None, trace id)
 # Gateway의 호출 한도(429 + Retry-After)는 Agent의 실패가 아니므로 Retry-After만큼 기다렸다 새 요청으로 다시 보낸다(RATE_RETRIES번까지).
-def trial(urls, agent, case, token):
+def trial(urls, agent, case, token, version=None):
     body = {**ref.load("invocation"), "input": {"type": "message", "content": case["input"]}}
     for _ in range(RATE_RETRIES + 1):
         trace = "00-" + uuid.uuid4().hex + "-" + uuid.uuid4().hex[:16] + "-01"
-        status, headers, out = call_json("POST", f"{urls['platform-api']}/v1/agents/{agent}/invocations", body,
-                                         {"Authorization": "Bearer " + token, "Idempotency-Key": "eval-" + uuid.uuid4().hex,
-                                          "traceparent": trace})
-        if status != 429 or "Retry-After" not in headers:
+        headers = {"Authorization": "Bearer " + token, "Idempotency-Key": "eval-" + uuid.uuid4().hex, "traceparent": trace}
+        if version:
+            headers[VERSION_HEADER] = version
+        status, answer, out = call_json("POST", f"{urls['platform-api']}/v1/agents/{agent}/invocations", body, headers)
+        if status != 429 or "Retry-After" not in answer:
             break
-        time.sleep(float(headers["Retry-After"]))
+        time.sleep(float(answer["Retry-After"]))
     trace_id = trace.split("-")[1]
     return grade(case, status, out, read_spans(urls, trace_id, case["expect"].get("tool"))), trace_id
 
 
 # dataset 전체를 k번씩 시행해 보고서를 만든다: {"evaluation": 평가 결과(계약), "cases": [...], "failures": {분류: 과제 수}}.
+# version이 없으면 Registry의 최신 버전(정문 API의 기본)을, 있으면 그 버전(등록 전 후보 포함)을 평가한다.
 # 평가 결과의 traceId는 처음 실패한 시행의 trace(없으면 첫 시행)다. 실패 원인을 trace로 바로 따라가게.
-def evaluate(urls, dataset=None, trials=TRIALS):
+def evaluate(urls, dataset=None, trials=TRIALS, version=None):
     dataset = dataset or load_dataset()
     agent, manifest = dataset["agent"], load_manifest(dataset["agent"])
-    token = client.user_token(urls["idp"], "user-demo")
+    if version is None:
+        version = call_json("GET", f"{urls['agent-registry']}/v1/agents/{agent}")[2]["version"]
+    token = client.user_token(urls["idp"], EVALUATOR)
     cases, per_case, failures, failed_traces, all_traces = [], [], Counter(), [], []
     for case in dataset["cases"]:
-        results = [trial(urls, agent, case, token) for _ in range(trials)]
+        results = [trial(urls, agent, case, token, version) for _ in range(trials)]
         per_case.append([failure for failure, _ in results])
         classes = [failure for failure in per_case[-1] if failure]
         failures.update(set(classes))  # 과제 하나는 분류마다 한 번만 센다
@@ -132,7 +138,7 @@ def evaluate(urls, dataset=None, trials=TRIALS):
         cases.append({"id": case["id"], "passed": not classes, "failures": classes, "traceIds": [t for _, t in results]})
     total = score(per_case)
     record = {"evaluationId": "eval-" + uuid.uuid4().hex[:12], "datasetVersion": dataset["datasetVersion"],
-              "agentVersion": manifest["metadata"]["version"], "manifestDigest": ref.canonical_digest(manifest),
+              "agentVersion": version, "manifestDigest": ref.canonical_digest(manifest),
               "policyVersion": ref.load("policy")["policyVersion"], "metric": dataset["metric"], "score": total,
               "threshold": dataset["threshold"], "passed": total >= dataset["threshold"],
               "traceId": (failed_traces or all_traces)[0]}

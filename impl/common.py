@@ -4,6 +4,7 @@ from __future__ import annotations
 import hmac
 import importlib.util
 import json
+import re
 import sys
 import threading
 import time
@@ -20,6 +21,8 @@ KEY_ENV = "IMPL_INTERNAL_KEY"  # 내부 구간 서명에 쓰는 공유 비밀값
 DATABASE_ENV = "IMPL_DATABASE_URL"  # 도구 경로 effect ledger가 쓰는 PostgreSQL 주소를 담는 환경 변수 이름
 SIGNATURE_HEADER = "X-Internal-Signature"
 TIMEOUT_HEADER = "Request-Timeout-Ms"  # 호출자에게 남은 시간(ms). 계약 0.2.0(ADR-038)
+VERSION_HEADER = "Agent-Version"  # 정문 API에서 부를 Agent 버전(SemVer). 없으면 Registry의 최신 버전(K9)
+SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")  # SemVer 2.0의 MAJOR.MINOR.PATCH(앞자리 0 금지)
 MAX_BODY = 65536  # 요청 본문 최대 크기(64KB). 이보다 크면 거부한다.
 # 받는 쪽이 남은 시간에 맞춰 먼저 504를 돌려줄 수 있도록, 보내는 쪽은 그보다 조금 더 기다린다.
 ANSWER_MARGIN_S = 0.1
