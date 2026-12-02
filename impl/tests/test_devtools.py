@@ -43,7 +43,7 @@ class DevToolsServerTests(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.assertIn("text/html", resp.headers["Content-Type"])
             page = resp.read().decode("utf-8")
-        for api in ("/api/journey", "/api/agents/", "/api/invoke", "/api/evaluate", "/api/tune"):
+        for api in ("/api/journey", "/api/agents/", "/api/invoke", "/api/evaluate", "/api/tune", "/api/push", 'id="chat"'):
             with self.subTest(api):
                 self.assertIn(api, page)
 
@@ -100,12 +100,45 @@ class DevToolsServerTests(unittest.TestCase):
         self.assertEqual([c["name"] for c in cards], ["invoice-summary"] * len(cards))
         self.assertEqual(call_json("GET", registry + "no-such-agent/versions")[0], 404)
 
+    # U6 채팅: 화면에서 예제 Agent(ai-coach-guide)를 push하고, 대화 한 턴마다 답·출처·trace·token 수를 본다.
+    def test_chat_with_pushed_agent(self):
+        status, _, out = call_json("POST", self.url + "/api/push", {}, timeout=40)
+        self.assertEqual((status, out["status"]), (200, 201), out)
+        self.assertEqual(out["body"]["agentId"], "ai-coach-guide")
+        status, _, out = call_json("POST", self.url + "/api/push", {}, timeout=40)
+        self.assertEqual((status, out["status"]), (200, 409))  # 같은 버전은 다시 올리지 않는다
+        status, _, out = call_json("POST", self.url + "/api/invoke", {"agent": "ai-coach-guide", "content": "AI코치가 뭐야?"},
+                                   timeout=20)
+        self.assertEqual((status, out["status"]), (200, 200), out)
+        self.assertIn("kb://ai-coach-guide/", out["body"]["output"]["content"])  # 가짜 모델은 프롬프트(찾은 자료·출처)를 되돌린다
+        self.assertIn("execute_tool kb-search", [s["name"] for s in out["spans"]])
+        usage = out["usage"]  # 모델 경로 span(chat {모델})의 GenAI token 수를 모은 것
+        self.assertEqual((usage["model"], usage["calls"]), ("stub", 1))
+        self.assertGreater(usage["inputTokens"], 0)
+        self.assertGreater(usage["outputTokens"], 0)
+
+    # 부를 Agent 이름은 Registry 이름 규칙대로. 없는 Agent는 정문 API의 404를 그대로 보여 준다.
+    def test_invoke_agent_name_is_checked(self):
+        self.assertEqual(call_json("POST", self.url + "/api/invoke", {"agent": "../x", "content": "x"})[0], 400)
+        self.assertEqual(call_json("POST", self.url + "/api/invoke", {"agent": 3, "content": "x"})[0], 400)
+        status, _, out = call_json("POST", self.url + "/api/invoke", {"agent": "no-such-agent", "content": "x"}, timeout=15)
+        self.assertEqual((status, out["status"]), (200, 404))
+
 
 class DevToolsMakeTargetTests(unittest.TestCase):
     # make devtools 가 화면을 띄운다.
     def test_make_devtools_target(self):
         makefile = (IMPL.parent / "Makefile").read_text(encoding="utf-8")
         self.assertIn("devtools:\n\t$(PYTHON) impl/devtools/server.py", makefile)
+
+    # make onboard 는 예제 Agent를 올린 채로 화면을 띄운다. MODEL=claude면 실제 모델(make live와 같은 키 규칙).
+    def test_make_onboard_target(self):
+        makefile = (IMPL.parent / "Makefile").read_text(encoding="utf-8")
+        self.assertIn("onboard:\n\t$(PYTHON) impl/devtools/server.py --onboard --model $(MODEL)", makefile)
+        from devtools import server
+        args = server.parse_args(["--onboard", "--model", "claude", "--no-open"])
+        self.assertEqual((args.onboard, args.model, args.no_open), (True, "claude", True))
+        self.assertEqual(server.parse_args([]).model, "fake")
 
 
 if __name__ == "__main__":

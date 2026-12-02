@@ -24,6 +24,7 @@ AI Agent Platform Core System의 정의 문서(가이드 포털)와 그 구현 �
 | 계약·포털 테스트 | `python -m unittest discover -s tests -v` |
 | 관통 시나리오 10단계 | `make skeleton` |
 | Agent 올리기 흐름 | `make push-demo` (예제 `examples/agents/ai-coach-guide`) |
+| 처음 온 개발자 화면 | `make onboard` (예제 Agent를 올리고 DevTools 채팅. `MODEL=claude`면 실제 모델) |
 | 실제 모델로 묻기 | `ANTHROPIC_API_KEY=... make live Q="질문"` (요금이 든다. CI·테스트는 부르지 않는다) |
 | 장애 시나리오 표 | `make scenarios` |
 | 포털 다시 만들기 | `python scripts/build_portal.py --write` (docs를 바꿨으면 결과도 커밋) |

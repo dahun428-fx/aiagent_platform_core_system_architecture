@@ -65,6 +65,13 @@ label { color: var(--muted); font-size: 13px; }
 .timeline i { position: absolute; top: 0; bottom: 0; background: var(--bar); border-radius: 3px; min-width: 2px; }
 .span.error .timeline i { background: var(--red); opacity: .5; }
 .attrs { grid-column: 1 / -1; color: var(--muted); font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
+.chat-log { display: flex; flex-direction: column; gap: 8px; margin: 10px 0; }
+.chat-log:empty { display: none; }
+.msg { border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; max-width: 100%; }
+.msg.user { align-self: flex-end; background: var(--code); max-width: 85%; white-space: pre-wrap; }
+.msg.agent pre { background: transparent; padding: 0; margin: 0; font-family: inherit; font-size: 14px; }
+.msg .meta { color: var(--muted); font-size: 12.5px; margin-top: 6px; }
+#chat-agent { width: 180px; }
 @media (max-width: 640px) {
   .span { grid-template-columns: 1fr; }
   table.narrow-hide th:nth-child(4), table.narrow-hide td:nth-child(4),
@@ -76,9 +83,26 @@ label { color: var(--muted); font-size: 13px; }
 <body>
 <main>
   <header>
-    <h1>Agent DevTools<small>invoice-summary · 로컬 스택</small></h1>
-    <p class="hint">Agent 하나가 등록되고, 호출되고, 추적되고, 평가되고, 튜닝되는 과정을 표준 형식(A2A Agent Card, OTel span, 평가 결과) 그대로 봅니다.</p>
+    <h1>Agent DevTools<small>로컬 스택</small></h1>
+    <p class="hint">Agent가 올라가고, 호출되고, 추적되고, 평가되고, 튜닝되는 과정을 표준 형식(A2A Agent Card, OTel span, 평가 결과) 그대로 봅니다.</p>
   </header>
+
+  <section class="panel" id="chat" aria-labelledby="chat-title">
+    <div class="panel-head">
+      <span class="layer">Factory · Runtime · Tools · Gateway</span>
+      <h2 id="chat-title">올린 Agent와 채팅</h2>
+      <button id="run-push" type="button" class="secondary">예제 Agent 올리기</button>
+    </div>
+    <p class="hint"><code>examples/agents/ai-coach-guide</code>를 <code>agentctl push</code>로 올리고(<code>make onboard</code>는 미리 올려 둡니다), 질문마다 답·출처·trace·모델 token 수를 봅니다. Agent는 대화 이력 없이 한 턴씩 답합니다.</p>
+    <div class="row">
+      <label for="chat-agent">Agent</label>
+      <input type="text" id="chat-agent" value="ai-coach-guide">
+      <span class="hint" id="chat-total"></span>
+    </div>
+    <div id="chat-log" class="chat-log" aria-live="polite"></div>
+    <textarea id="chat-input" aria-label="질문">AI코치는 뭐 하는 서비스야?</textarea>
+    <div class="row"><button id="run-chat" type="button">보내기</button></div>
+  </section>
 
   <section class="panel" aria-labelledby="journey-title">
     <div class="panel-head">
@@ -134,7 +158,7 @@ label { color: var(--muted); font-size: 13px; }
 <script>
 "use strict";
 const $ = (sel) => document.querySelector(sel);
-const state = { steps: [], results: {} };
+const state = { steps: [], results: {}, tokens: { input: 0, output: 0 } };
 
 // DOM 요소를 만든다. 글자는 textContent 로만 넣는다(응답 내용이 HTML로 해석되지 않게).
 function el(tag, attrs, ...children) {
@@ -266,6 +290,51 @@ function invokeView(data) {
     el("h3", {}, `trace (span ${data.spans.length}개)`), traceView(data.spans),
     el("details", {}, el("summary", {}, "응답 본문"), el("pre", {}, JSON.stringify(b, null, 2))));
 }
+
+// 채팅 한 턴: 답(또는 거부 이유), 실행된 버전, 모델 token 수, trace(접힘)
+function chatView(data) {
+  const b = data.body || {};
+  const ok = data.status === 200;
+  const u = data.usage;
+  return el("div", { class: "msg agent" },
+    el("pre", {}, ok ? b.output.content : `${b.code || ""} ${b.detail || ""}`.trim()),
+    el("div", { class: "meta" }, pill(ok ? "green" : "red", `HTTP ${data.status}`), " ",
+      ok ? `Agent ${b.agentVersion} · ` : "",
+      u.calls ? `모델 ${u.model} ${u.calls}번 · 입력 ${u.inputTokens} / 출력 ${u.outputTokens} token · ` : "모델 호출 없음 · ",
+      "trace ", el("code", {}, data.traceId)),
+    el("details", {}, el("summary", {}, `trace (span ${data.spans.length}개)`), traceView(data.spans)));
+}
+
+function chatNote(kind, text) {
+  $("#chat-log").append(el("div", { class: "meta" }, pill(kind, kind === "green" ? "OK" : "실패"), " ", text));
+}
+
+$("#run-push").addEventListener("click", () => busy(async () => {
+  try {
+    const out = await api("POST", "/api/push", {});
+    const b = out.body || {};
+    chatNote(out.status === 201 ? "green" : "red",
+      out.status === 201 ? `push ${b.agentId} ${b.version} · ${b.digest}` : `push ${out.status} · ${b.detail || ""}`);
+  } catch (err) {
+    chatNote("red", `push 실패: ${err.message}`);
+  }
+}));
+
+$("#run-chat").addEventListener("click", () => busy(async () => {
+  const content = $("#chat-input").value.trim();
+  if (!content) return;
+  $("#chat-log").append(el("div", { class: "msg user" }, content));
+  try {
+    const data = await api("POST", "/api/invoke", { agent: $("#chat-agent").value.trim(), content });
+    $("#chat-log").append(chatView(data));
+    state.tokens.input += data.usage.inputTokens;
+    state.tokens.output += data.usage.outputTokens;
+    $("#chat-total").textContent = `이 화면 누적 token: 입력 ${state.tokens.input} / 출력 ${state.tokens.output}`;
+    $("#chat-input").value = "";
+  } catch (err) {
+    chatNote("red", `호출 실패: ${err.message}`);
+  }
+}));
 
 $("#run-journey").addEventListener("click", () => busy(async () => {
   $("#journey-error").hidden = true;
