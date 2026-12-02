@@ -10,6 +10,7 @@ AI Agent Platform Core System의 정의 문서(가이드 포털)와 그 구현 �
 |---|---|
 | `docs/`, `adr/`, `contracts/`, `portal/` | 가이드 본문, 결정 기록, 계약(JSON Schema·OpenAPI), 생성된 오프라인 포털 |
 | `impl/` | 10개 Core System 층을 얇게 관통하는 실행 가능한 구현. 시작점은 [`impl/README.md`](impl/README.md) |
+| `examples/agents/` | 개발자 저장소에서 만드는 Agent 예제(플랫폼 모듈을 import 하지 않음). `impl/factory/agentctl.py push`로 올린다 |
 | `scripts/` | 포털 빌드, 용어 검사, `agentctl.py`(Agent Manifest 검사 CLI) |
 | `tests/` | 계약·포털·패키징 테스트 |
 
@@ -22,6 +23,7 @@ AI Agent Platform Core System의 정의 문서(가이드 포털)와 그 구현 �
 | impl 테스트 한 파일 | `python -m unittest discover -s impl/tests -p test_layers.py` |
 | 계약·포털 테스트 | `python -m unittest discover -s tests -v` |
 | 관통 시나리오 10단계 | `make skeleton` |
+| Agent 올리기 흐름 | `make push-demo` (예제 `examples/agents/ai-coach-guide`) |
 | 장애 시나리오 표 | `make scenarios` |
 | 포털 다시 만들기 | `python scripts/build_portal.py --write` (docs를 바꿨으면 결과도 커밋) |
 | 용어 검사 | `python scripts/check_terms.py` |

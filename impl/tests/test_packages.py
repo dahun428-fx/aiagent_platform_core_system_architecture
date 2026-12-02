@@ -155,6 +155,17 @@ class PushTests(unittest.TestCase):
         status = call_json("GET", self.stack.urls["agent-registry"] + "/v1/agents/ai-coach-guide/versions/1.0.8")[0]
         self.assertEqual(status, 404)
 
+    # 카드만 등록된 버전(예: 미리 등록한 my-tool-agent 0.1.0)과 같은 이름·버전의 패키지도 409이고, 패키지 저장소에 zip이 남지 않는다.
+    def test_push_over_card_only_version_is_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            agent = copy_example(tmp)
+            for f in ("agent-manifest.json", "agent-card.json"):
+                text = (agent / f).read_text(encoding="utf-8").replace('"1.0.0"', '"0.1.0"').replace('"ai-coach-guide"', '"my-tool-agent"')
+                (agent / f).write_text(text, encoding="utf-8")
+            code, out = self.push(agent, self.token("user-developer"))
+            self.assertEqual((code, out["status"]), (1, 409))
+        self.assertFalse((Path(self.stack.packages) / "my-tool-agent").exists())
+
     # 올리려면 agents.publish scope가 있는 토큰이 필요하다(없으면 403, 토큰이 없거나 틀리면 401).
     def test_push_needs_publish_scope(self):
         self.assertEqual(self.push(EXAMPLE, self.token("user-demo"))[1]["status"], 403)

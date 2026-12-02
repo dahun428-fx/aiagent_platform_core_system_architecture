@@ -26,6 +26,10 @@ SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")  # SemVer 2.0�
 MAX_BODY = 65536  # 요청 본문 최대 크기(64KB). 이보다 크면 거부한다.
 # 받는 쪽이 남은 시간에 맞춰 먼저 504를 돌려줄 수 있도록, 보내는 쪽은 그보다 조금 더 기다린다.
 ANSWER_MARGIN_S = 0.1
+class TooLarge(Exception):
+    """요청 본문이 받는 쪽의 상한보다 크다."""
+
+
 # 요청 스레드마다 지금 처리 중인 Agent 호출의 deadline(time.monotonic 기준)과 앱에 돌려줄 Retry-After를 담는다.
 # ThreadingHTTPServer는 요청 하나를 스레드 하나가 끝까지 처리하므로, 중간 코드를 고치지 않고 다음 구간 호출까지 전달된다.
 current = threading.local()
@@ -66,6 +70,15 @@ class JsonHandler(BaseHTTPRequestHandler):
         if size <= 0 or size > MAX_BODY:
             raise ValueError("invalid body size")
         return json.loads(self.rfile.read(size))
+
+    # 요청 본문을 바이트 그대로 읽는다(Agent 패키지 zip). 크기가 0이면 ValueError, limit을 넘으면 TooLarge.
+    def read_body(self, limit):
+        size = int(self.headers.get("Content-Length", "0"))
+        if size <= 0:
+            raise ValueError("invalid body size")
+        if size > limit:
+            raise TooLarge()
+        return self.rfile.read(size)
 
     # JSON 응답을 보낸다. 브라우저가 내용 형식을 추측하지 않도록 nosniff 헤더를 붙인다.
     def send_json(self, status, payload, content_type="application/json", headers=None):
@@ -117,6 +130,11 @@ class ResponseLost(ConnectionError):
 def call_json(method, url, body=None, headers=None, timeout=5.0):
     data = None if body is None else json.dumps(body).encode()
     return send(Request(url, data=data, method=method, headers={"Content-Type": "application/json", **(headers or {})}), timeout)
+
+
+# 바이트 본문(zip 같은)을 POST한다. 돌려주는 값과 예외는 call_json과 같다.
+def call_bytes(url, data, content_type, headers=None, timeout=5.0):
+    return send(Request(url, data=data, method="POST", headers={"Content-Type": content_type, **(headers or {})}), timeout)
 
 
 # OAuth 토큰 엔드포인트처럼 form(application/x-www-form-urlencoded)으로 POST한다(RFC 6749). 돌려주는 값과 예외는 call_json과 같다.

@@ -273,3 +273,19 @@ make devtools                  # DevTools 화면: 10단계, Agent 버전·평가
 - 평가 결과의 `manifestDigest`는 Agent 폴더의 Manifest를 가리킨다. 같은 Manifest에 설정만 바꾼 후보는 digest가 같고 버전으로만 구분된다.
 - 새 버전을 등록하면 곧바로 모든 기본 호출이 그 버전으로 간다. 일부 트래픽만 보내는 canary나 되돌리기(rollback) 표시는 아직 없다.
 - DevTools 화면은 로컬 확인용이라 인증이 없고 127.0.0.1에만 바인딩한다. 호출은 `user-demo`, 평가·튜닝은 평가 계정으로 한다.
+
+## Agent 올리기 (U2)
+
+개발자는 자기 저장소에서 Agent 폴더(코드 + 지시문 + 설정)를 만들고 명령 하나로 올린다. 예제는 `examples/agents/ai-coach-guide`다.
+
+```
+개발자 폴더 ──agentctl push──→ Platform APIs  POST /v1/agent-packages   (Bearer, agents.publish scope)
+             (zip, digest)          └→ Agent Factory Registry  POST /v1/packages
+                                         ├ 검사 (factory/package.py)  걸리면 422, 아무것도 남기지 않음
+                                         ├ 패키지 저장소 <Agent>/<버전>.zip   같은 버전이면 409
+                                         └ agent_cards 새 줄(Agent Card)       → 201 {agentId, version, digest}
+```
+
+검사: zip인가, 경로가 zip 밖으로 나가지 않는가, 크기(올릴 때 5MB, 풀었을 때 20MB), 필수 파일(`agent-manifest.json`, `agent-card.json`, entrypoint 모듈), Manifest 스키마, A2A 1.0 Agent Card, 둘의 이름·버전 일치, 요청한 도구가 플랫폼에 있는가, 비밀값처럼 보이는 문자열(API 키, 개인 키). 같은 폴더는 언제 묶어도 같은 바이트라 digest가 그 버전 코드의 지문이다.
+
+`make push-demo`가 올리기 → 다시 올리기(409) → 비밀값이 든 패키지(422) → 호출까지 보여 준다. 올린 Agent를 Runtime이 띄우는 것은 U3다.

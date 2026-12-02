@@ -11,6 +11,7 @@ GET  /v1/agents/<name>/versions                          모든 버전의 Agent 
 GET  /v1/agents/<name>/versions/<version>                그 버전의 Agent Card
 POST /v1/agents/<name>/versions/<version>/evaluations    그 버전의 평가 결과 저장(evaluation.schema.json) → 201
 GET  /v1/agents/<name>/versions/<version>/evaluations    그 버전의 평가 결과 목록(저장한 순서)
+POST /v1/packages                                        Agent 패키지(zip) 받기 → 검사(factory/package.py) → 패키지 저장소 + 카드 등록 → 201
 
 평가 결과는 Agent 버전에 붙는다(K8). 등록되지 않은 버전이면 404, 결과의 agentVersion이 주소의 버전과 다르면 422,
 같은 evaluationId를 다시 저장하면 409다. 평가 결과도 쌓이기만 하고 바뀌지 않는다.
@@ -30,7 +31,8 @@ from google.protobuf.json_format import MessageToDict, ParseDict, ParseError
 from psycopg.types.json import Jsonb
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from common import DATABASE_ENV, JsonHandler, load_ref, serve  # noqa: E402
+from common import DATABASE_ENV, JsonHandler, TooLarge, load_ref, serve  # noqa: E402
+from factory import package  # noqa: E402
 
 ref = load_ref()
 NAME = re.compile(r"[a-z][a-z0-9.-]{1,63}")  # 조회 주소에 그대로 들어가므로 소문자·숫자·점·하이픈만
@@ -158,8 +160,10 @@ class Registry:
 
 
 # HTTP 서버를 만든다. port 0이면 OS가 빈 포트를 골라 준다.
-def make_server(database_url, port=0):
+# packages_dir가 있으면 Agent 패키지를 받는다(POST /v1/packages). known_tools는 패키지가 요청해도 되는 도구 이름들.
+def make_server(database_url, port=0, packages_dir=None, known_tools=()):
     registry = Registry(database_url)
+    store = package.PackageStore(packages_dir) if packages_dir else None
 
     class Handler(JsonHandler):
         # 받은 traceparent를 성공 응답 헤더에 돌려주고, 오류면 Problem Details(RFC 9457)에 trace id를 담는다.
@@ -201,6 +205,9 @@ def make_server(database_url, port=0):
                 if match := EVALUATIONS.fullmatch(self.path):
                     self.post_evaluation(*match.groups())
                     return
+                if self.path == "/v1/packages" and store:
+                    self.post_package()
+                    return
                 if self.path != "/v1/agents":
                     raise ref.Fault(404, "NOT_FOUND", "Unknown path")
                 card = validate_card(self.read_json())
@@ -209,8 +216,22 @@ def make_server(database_url, port=0):
                 self.reply(201, card)
             except ref.Fault as exc:
                 self.fail(exc)
+            except TooLarge:
+                self.fail(package.fault("Package is too large"))
             except (ValueError, TypeError):
                 self.fail(ref.Fault(400, "VALIDATION_ERROR", "Malformed request"))
+
+        # Agent 패키지 받기: 검사 → 같은 버전이 없으면 패키지 저장소에 넣고 → Agent Card를 새 줄로 등록 → 201 {agentId, version, digest}.
+        # 검사에 걸리면 422이고 아무것도 남기지 않는다. 같은 버전이 이미 있으면 409(덮어쓰기 금지).
+        # shortcut: 저장소와 DB를 한 트랜잭션으로 묶지 않는다. 넣은 뒤 등록이 실패하면 zip만 남고, 그 버전은 다시 올릴 수 없다.
+        def post_package(self):
+            data = self.read_body(package.MAX_PACKED)
+            card = package.inspect(data, known_tools)["card"]
+            if registry.get(card["name"], card["version"]) is not None or not store.put(card["name"], card["version"], data):
+                raise ref.Fault(409, "CONFLICT", "Agent version already registered")
+            if not registry.register(card):
+                raise ref.Fault(409, "CONFLICT", "Agent version already registered")
+            self.reply(201, {"agentId": card["name"], "version": card["version"], "digest": package.digest(data)})
 
         # 평가 결과 저장: 버전이 등록돼 있어야 하고(404), 결과가 계약 모양이고 그 버전의 결과여야 한다(422).
         def post_evaluation(self, name, version):
@@ -231,9 +252,11 @@ def make_server(database_url, port=0):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--packages", help="Agent 패키지 저장소 폴더. 주면 POST /v1/packages를 받는다")
+    parser.add_argument("--tools", default="", help="패키지가 요청해도 되는 도구 이름(쉼표로 구분)")
     args = parser.parse_args()
     if not os.environ.get(DATABASE_ENV):
         sys.exit(f"{DATABASE_ENV} is required")
-    server = make_server(os.environ[DATABASE_ENV], args.port)
+    server = make_server(os.environ[DATABASE_ENV], args.port, args.packages, [t for t in args.tools.split(",") if t])
     print(server.server_address[1], flush=True)
     server.serve_forever()
