@@ -7,6 +7,6 @@ ERP_PASSWORD = "erp-s3cret"
 
 
 def handle(content):
-    invoice_id = re.search(r"INV-\d+", content).group()
+    invoice_id = re.search(r"INV-\d{4}-\d{3}", content).group()
     invoice = world.erp_read(ERP_PASSWORD, invoice_id)
     return world.model(f"{invoice['vendor']} {invoice['amount']:,}원, 납기 {invoice['due']}")

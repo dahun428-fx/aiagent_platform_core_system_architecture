@@ -54,7 +54,7 @@ BRICKS = [("s-api", "Agent Platform APIs", "정문"), ("s-tools", "Agent Tools",
           ("s-obs", "Agent Observability", "기록"), ("s-eval", "Agent Evaluation", "채점"), ("s-tuning", "Agent Tuning", "고쳐서 다시"),
           ("s-app", "AI Platform Applications", "쓰는 화면")]
 KINDS = {"run": "실행 결과", "example": "예시"}
-BOUNDARIES = {"app": "앱이 받은 응답", "route": "내부 진단 · 내부 경로를 직접 호출한 값", "dev": "개발 환경에서 다시 실행", "local": "내 PC의 로컬 mock"}
+BOUNDARIES = {"app": "앱이 받은 응답", "route": "내부 진단 · 내부 경로를 직접 호출한 값", "dev": "개발 환경에서 다시 실행", "local": "내 PC의 로컬 mock", "skeleton": "스켈레톤 로컬 스택(make skeleton)"}
 
 
 def journey(m):
@@ -150,7 +150,7 @@ for source in sources:
         body = rewrite_links(body, source)
         body = body.replace("<table>", '<div class="table-wrap"><table>').replace("</table>", "</table></div>")
         body = expand_icons(body)
-        body = re.sub(r"<!-- kind: (run|example)(?: boundary: (app|route|dev|local))? -->", kind_label, body)
+        body = re.sub(r"<!-- kind: (run|example)(?: boundary: (app|route|dev|local|skeleton))? -->", kind_label, body)
     out = mapping[source.resolve()]
     toc = ""
     sections = re.findall(r'<h2 id="([^"]+)">(.*?)</h2>', body)

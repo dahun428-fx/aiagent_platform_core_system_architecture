@@ -83,9 +83,10 @@ Agent Platform APIs가 하는 일은 넷입니다.
 
 | 항목 | 등급 | 확인하는 곳 |
 |---|---|---|
-| Agent 호출 API(동기), 테넌트 비교, 멱등성, Problem Details | 실행 | 로컬 mock, 적합성 C3~C6 |
-| 목록·상태 조회·취소·이벤트·승인 API | 계약 | `contracts/agent-gateway.openapi.json`. 로컬 mock은 501 |
-| 회사 IdP의 토큰 검증 | 정의 | 로컬 mock은 고정 토큰 `Bearer mock-user`만 받습니다 |
+| Agent 호출 API(동기), 테넌트 비교, 멱등성, Problem Details | 실행 | 스켈레톤(`make skeleton` 3단계), 로컬 mock, 적합성 C3~C6 |
+| 결과 조회, Agent Card 조회 | 실행 | 스켈레톤 `GET /v1/agents/{agentId}/invocations/{invocationId}`, `GET /v1/agents/{agentId}` |
+| 목록·취소·이벤트·승인 API | 계약 | `contracts/agent-gateway.openapi.json`. 로컬 mock은 501 |
+| 토큰 검증(RFC 9068 JWT, JWKS) | 실행 | 스켈레톤의 IdP stub `impl/identity/idp.py`. 회사 IdP 연동은 정의 단계이고, 로컬 mock은 고정 토큰 `Bearer mock-user`만 받습니다 |
 </div>
 
 ## 규칙
@@ -136,102 +137,92 @@ Agent Platform APIs가 하는 일은 넷입니다.
 
 ## 사례 조건
 
-재무팀 사용자가 업무 앱에서 청구서 `INV-2048`의 요약을 요청하고, 응답이 늦어 앱이 같은 요청을 재전송하는 경우입니다. 이 예시에서는 Agent Platform APIs가 호출자를 확인하고 재전송을 한 번으로 처리하는 과정을 요청·응답 원문으로 봅니다. 역할과 값은 [예시 구성](02-big-picture.md)과 같습니다.
+`user-demo`가 업무 앱에서 청구서 `INV-2026-001`의 요약을 요청하고, 응답이 늦어 앱이 같은 요청을 재전송하는 경우입니다. 이 예시에서는 Agent Platform APIs가 호출자를 확인하고 재전송을 한 번으로 처리하는 과정을 요청·응답 원문으로 봅니다. 값은 [예시 구성](02-big-picture.md)과 같고, 응답은 모두 스켈레톤에서 실제로 받은 값입니다.
 
 | 항목 | 값 |
 |---|---|
-| 호출자 | 재무팀 사용자 `finance.analyst` (`agents.invoke` `models.invoke` `tools.read` `tools.write`) |
-| Agent | `invoice-summary` `1.2.0`, `requiredScopes`: `agents.invoke` `models.invoke` `tools.read` |
-| 테넌트 | `finance` |
-| 입력 | `"청구서 INV-2048 요약해 줘"` |
-| 데이터 분류 | `confidential` |
+| 호출자 | `user-demo` (`agents.invoke` `models.invoke` `tools.read`) |
+| Agent | `invoice-summary` 1.0.0 |
+| 테넌트 | `tenant-demo` |
+| 입력 | `"청구서 INV-2026-001 요약해 줘"` |
+| 데이터 분류 | `internal` |
 | 상황 | 응답 지연으로 앱이 같은 `Idempotency-Key`로 한 번 더 보냅니다 |
 
 ## 요청과 응답
 
-업무 앱이 보낸 요청입니다.
+업무 앱이 보낸 요청입니다. 본문은 `examples/fixtures/invocation.json`에 입력만 바꾼 것입니다.
 
 <!-- kind: example -->
 
 ```text
 POST /v1/agents/invoice-summary/invocations
-Authorization: Bearer <회사 IdP가 발급한 access token>
-traceparent: 00-<trace-id>-<span-id>-01
+Authorization: Bearer <IdP가 user-demo에게 발급한 access token (RFC 9068 JWT)>
 Idempotency-Key: <재전송 요청을 식별하는 키>
 ```
 
 ```json
 {
-  "input": {"type": "message", "content": "청구서 INV-2048 요약해 줘"},
-  "context": {"tenantId": "finance", "dataClassification": "confidential"},
-  "execution": {"mode": "sync", "timeoutMs": 30000}
+  "input": {"type": "message", "content": "청구서 INV-2026-001 요약해 줘"},
+  "context": {"tenantId": "tenant-demo", "dataClassification": "internal"},
+  "execution": {"mode": "sync", "timeoutMs": 5000}
 }
 ```
 
-앱이 받은 응답과, 같은 입력을 로컬 mock에 보냈을 때의 실제 응답입니다. 필드 구성은 같고 `agentVersion`과 `output.content`가 다릅니다.
+스켈레톤이 돌려준 응답입니다. 같은 키로 재전송한 두 번째 요청도 `invocationId`까지 똑같은 응답을 받았습니다.
 
-<!-- kind: example -->
+<!-- kind: run boundary: skeleton -->
 
 ```json
 {
-  "invocationId": "inv-…",
-  "agentVersion": "1.2.0",
+  "invocationId": "inv-1b0e281256434f7b91ff38db2a20d18a",
+  "agentVersion": "1.0.0",
   "status": "succeeded",
-  "output": {"type": "message", "content": "한빛상사 2026년 10월분 청구서(INV-2048)입니다. 합계 12,400,000원, 납기 11월 30일입니다."},
-  "traceparent": "00-…-…-01",
+  "output": {"type": "message", "content": "mock:거래처 한빛상사 / 합계 1,250,000원 / 지급 상태 미지급"},
+  "traceparent": "00-df833beb25709006ddcbd20c56360f6e-26616cdbba8cb338-01",
   "routeDecisionId": "route-self-hosted",
-  "usage": {"inputTokens": 412, "outputTokens": 58}
+  "usage": {"inputTokens": 24, "outputTokens": 9}
 }
 ```
 
-<!-- kind: run boundary: local -->
-
-```json
-{
-  "invocationId": "inv-9946215c02f347bd8ba5de71ca079905",
-  "agentVersion": "0.1.0",
-  "status": "succeeded",
-  "output": {"type": "message", "content": "mock:Summarize the invoice: tool:청구서 INV-2048 요약해 줘"},
-  "traceparent": "00-d0f1038087eb42d6b187b4c8ba5caa2a-ae9b01ef32f942d6-01",
-  "routeDecisionId": "route-self-hosted",
-  "usage": {"inputTokens": 7, "outputTokens": 7}
-}
-```
-
-- `routeDecisionId`가 `route-self-hosted`입니다. 데이터 분류가 `confidential`이라 회사 안 모델로 갔습니다.
-- 로컬 mock의 도구와 모델은 받은 글 앞에 `tool:`, `mock:`을 붙여 돌려주는 mock이라 실제 요약은 나오지 않습니다.
+- `agentVersion`: 경로에 버전을 적지 않았으므로 Registry의 최신 버전 1.0.0이 실행됐습니다.
+- `output.content`: 스켈레톤의 모델은 가짜 구현(fake)이라 앞에 `mock:`이 붙습니다. 지급 기한이 빠져 있는데, 이것이 [Agent Evaluation](18-agent-evaluation.md)이 찾아내는 1.0.0의 결함입니다.
+- `routeDecisionId`: 모델 경로가 고른 모델입니다. 정책에 따라 자체 호스팅 모델로 갔습니다.
+- `invocationId`, `traceparent`: 실행할 때마다 달라집니다.
 
 ## 처리 단계
 
-위 요청이 Agent Platform APIs에서 거치는 확인과, 그 확인에 쓰인 이 요청의 값입니다.
+위 요청이 Agent Platform APIs에서 거치는 확인과, 그 확인에 쓰인 이 요청의 값입니다. 순서는 `impl/platform_api.py`의 처리 순서입니다.
 
 | 순서 | 확인 | 이 요청의 값 | 결과 |
 |---|---|---|---|
-| 1 | 인증 | IdP가 발급한 토큰 | 호출자 `finance.analyst`, 테넌트 `finance` |
-| 2 | Agent 조회 | 경로의 `invoice-summary` | Registry의 고정 버전 `1.2.0` |
-| 3 | 테넌트 인가 | 본문 `tenantId` `finance` = 토큰의 테넌트 | 통과 |
-| 4 | scope 확인 | `requiredScopes` 3개를 호출자가 모두 가짐 | 통과 |
+| 1 | 인증 | IdP의 JWKS로 서명·발급자·대상·만료 검증 | 호출자 `user-demo`, 테넌트 `tenant-demo` |
+| 2 | 테넌트 인가 | 본문 `tenantId` `tenant-demo` = 토큰의 `tenant_id` | 통과 |
+| 3 | scope 확인 | 토큰에 `agents.invoke` 있음 | 통과 |
+| 4 | Agent 조회 | Registry에서 `invoice-summary` 조회 | 최신 버전 1.0.0 |
 | 5 | 멱등성 | 처음 보는 `Idempotency-Key` | Agent Runtime에 전달하고 결과를 키와 함께 저장 |
-| 6 | 재전송 | 같은 키, 같은 내용 | 저장된 결과를 반환. Agent 실행 0회 |
+| 6 | 재전송 | 같은 키, 같은 내용 | 저장된 결과를 반환. Agent는 다시 실행되지 않습니다 |
 
 ## 실패 사례
 
-같은 요청에서 조건 하나만 바꿨을 때의 결과입니다.
+같은 요청에서 조건 하나만 바꿨을 때 스켈레톤이 돌려준 응답입니다. 모두 RFC 9457 Problem Details 형식이고, `detail`은 응답 원문 그대로입니다.
 
-| 바꾼 조건 | 응답 | 멈춘 곳 |
-|---|---|---|
-| 앱이 `Authorization`을 붙이지 않음 | 401 | 1 인증. Agent 코드는 실행되지 않습니다 |
-| 본문 `tenantId`를 `hr`로 적음 | 403 | 3 테넌트 인가 |
-| 호출자가 `finance.viewer` (`agents.invoke`만 가짐) | 403 | 4 scope 확인 |
-| 같은 키로 입력을 `"청구서 INV-9999 요약해 줘"`로 바꿈 | 409 `CONFLICT` | 5 멱등성 |
-| `Idempotency-Key`를 빼고 보냄 | 422 `VALIDATION_ERROR` | 요청 검증 |
+<!-- kind: run boundary: skeleton -->
 
-본문의 테넌트가 토큰과 다를 때 로컬 mock이 실제로 돌려주는 403입니다.
+| 바꾼 조건 | 응답 | `detail` | 멈춘 곳 |
+|---|---|---|---|
+| `Authorization`을 붙이지 않음 | 401 `UNAUTHENTICATED` | `Bearer access token is required` | 1 인증. Agent 코드는 실행되지 않습니다 |
+| 본문 `tenantId`를 `tenant-other`로 적음 | 403 `FORBIDDEN` | `Token tenant does not match the request` | 2 테넌트 인가 |
+| 호출자를 `user-viewer`로 바꿈 | 403 `FORBIDDEN` | `Token lacks agents.invoke scope` | 3 scope 확인 |
+| 경로를 등록되지 않은 `my-message-agent`로 바꿈 | 404 `NOT_FOUND` | `Agent is not registered` | 4 Agent 조회 |
+| 같은 키로 입력을 `"청구서 INV-2026-002 요약해 줘"`로 바꿈 | 409 `CONFLICT` | `Idempotency key reused for different request` | 5 멱등성 |
+| `Idempotency-Key`를 빼고 보냄 | 422 `VALIDATION_ERROR` | `Idempotency-Key is required` | 요청 검증 |
 
-<!-- kind: run boundary: local -->
+본문의 테넌트가 토큰과 다를 때 받은 응답 전체입니다.
+
+<!-- kind: run boundary: skeleton -->
 
 ```json
-{"type": "about:blank", "title": "FORBIDDEN", "status": 403, "detail": "Tenant assertion does not match authenticated identity", "code": "FORBIDDEN", "traceId": "…"}
+{"type": "about:blank", "title": "FORBIDDEN", "status": 403, "detail": "Token tenant does not match the request", "code": "FORBIDDEN", "traceId": "e4280f62f4c342ca9b85f444d897d95c"}
 ```
 
 ## 직접 해 보기
@@ -240,7 +231,7 @@ Idempotency-Key: <재전송 요청을 식별하는 키>
 
 <ol class="mission">
 <li>토큰을 빼고 보내 보세요. 어느 단계에서 멈추나요.</li>
-<li>권한이 모자란 사용자(<code>finance.viewer</code>)로 보내면 Agent 코드가 실행되나요.</li>
+<li>권한이 모자란 사용자(<code>user-viewer</code>)로 보내면 Agent 코드가 실행되나요.</li>
 </ol>
 
 <details class="more" markdown="1"><summary>더 해 보기: 같은 요청을 여러 번 보내기</summary>
@@ -253,7 +244,7 @@ Idempotency-Key: <재전송 요청을 식별하는 키>
 </ol>
 </details>
 
-**내 PC에서 해 보기** [로컬 환경 구성 및 호출 실습](07-hands-on.md)의 실습 2가 이 요청을 그대로 보내 봅니다. 이 장의 응답을 그대로 재현하려면 [Agent Tools](15-agent-tools.md)의 명령을 씁니다.
+**내 PC에서 해 보기** 저장소 루트에서 `make skeleton`을 실행하면 3번째 줄(Agent 호출)이 이 장의 정상 호출과 404를 확인합니다. 실패 사례 표의 응답은 `impl/tests/test_guide_examples.py`가 같은 스택에 같은 요청을 보내 확인합니다. PostgreSQL이 필요합니다([로컬 환경 구성](07-hands-on.md)).
 
 ## 코드로 보기: Agent Platform APIs를 붙인다
 
@@ -266,9 +257,9 @@ Idempotency-Key: <재전송 요청을 식별하는 키>
 출발점의 Agent는 `invoke(request)`로 요청을 직접 받기 때문에, 다음 호출이 모두 그대로 실행됩니다.
 
 ```python
-agent.invoke({"content": "청구서 INV-2048 요약해 줘"})              # 보낸 사람이 없어도 요약이 나갑니다
-agent.invoke({"content": "청구서 INV-2048 요약해 줘", "key": "k1"})
-agent.invoke({"content": "청구서 INV-2048 요약해 줘", "key": "k1"})  # 같은 요청인데 모델을 또 부릅니다
+agent.invoke({"content": "청구서 INV-2026-001 요약해 줘"})              # 보낸 사람이 없어도 요약이 나갑니다
+agent.invoke({"content": "청구서 INV-2026-001 요약해 줘", "key": "k1"})
+agent.invoke({"content": "청구서 INV-2026-001 요약해 줘", "key": "k1"})  # 같은 요청인데 모델을 또 부릅니다
 ```
 
 ### enter()가 하는 일
@@ -292,7 +283,7 @@ enter(요청):
 <!-- kind: example -->
 ```python
 # examples/build/step1/mini_platform.py
-USERS = {"token-analyst": "finance.analyst", "token-viewer": "finance.viewer"}  # 회사 IdP를 흉내 낸 가짜 사용자 목록(토큰 -> 역할)
+USERS = {"token-demo": "user-demo", "token-viewer": "user-viewer"}  # 회사 IdP를 흉내 낸 가짜 사용자 목록(토큰 -> 사용자)
 done = {}  # 요청 번호 -> (내용, 결과)
 
 
@@ -325,9 +316,9 @@ def enter(request, agent):
 | 순서 | 요청 | 끝나는 곳 | 돌아오는 값 | 처리 기록 `done` | 모델 호출 |
 |---|---|---|---|---|---|
 | 1 | 번호 `k1`, 토큰 없음 | ① | `{'status': 401}` | 비어 있음 | 0 |
-| 2 | 번호 `k1`, `finance.analyst`의 토큰 | ④ ⑤ | `{'status': 200, 'output': '요약: 한빛상사 …'}` | `k1` | 1 |
+| 2 | 번호 `k1`, `user-demo`의 토큰 | ④ ⑤ | `{'status': 200, 'output': '요약: 한빛상사 …'}` | `k1` | 1 |
 | 3 | 2번과 똑같은 요청 | ② ③ | 2번과 같은 값 | `k1` | 1 |
-| 4 | 번호 `k1`, 내용만 `INV-9999` | ② ③ | `{'status': 409}` | `k1` | 1 |
+| 4 | 번호 `k1`, 내용만 `INV-2026-002` | ② ③ | `{'status': 409}` | `k1` | 1 |
 
 3번에서 모델 호출이 1에 머무는 것이 "한 번만 실행한다"의 실제 모습입니다. 4번은 번호는 같은데 내용이 다르므로, 실수이거나 누군가 번호를 가져다 쓴 것으로 보고 거절합니다. 1번이 `done`에 아무것도 남기지 않는다는 점도 눈여겨볼 만합니다. 거절된 요청이 번호를 차지하지 않으므로, 같은 번호 `k1`로 다시 보낸 2번이 정상 처리됩니다.
 
@@ -337,9 +328,9 @@ def enter(request, agent):
 ```diff
  # examples/build/step0/agent.py  →  examples/build/step1/agent.py
 -def invoke(request):
--    invoice_id = re.search(r"INV-\d+", request["content"]).group()
+-    invoice_id = re.search(r"INV-\d{4}-\d{3}", request["content"]).group()
 +def handle(content):
-+    invoice_id = re.search(r"INV-\d+", content).group()
++    invoice_id = re.search(r"INV-\d{4}-\d{3}", content).group()
      invoice = world.erp_read(ERP_PASSWORD, invoice_id)
 -    summary = world.model(f"{invoice['vendor']} {invoice['amount']:,}원, 납기 {invoice['due']}")
 -    return {"status": 200, "output": summary}
@@ -354,12 +345,12 @@ Agent 코드는 오히려 줄었습니다. 요청을 열어 보고 응답 형식
 
 <!-- kind: run boundary: local -->
 ```text
-응답 {'status': 200, 'output': '요약: 한빛상사 12,400,000원, 납기 2026-11-30'}
+응답 {'status': 200, 'output': '요약: 한빛상사 1,250,000원, 납기 2026-12-31'}
 PASS 1 토큰 없는 요청은 거절한다
 PASS 2 같은 요청이 두 번 와도 한 번만 실행한다
 FAIL 3 Agent 코드에 ERP 비밀번호가 없다
 FAIL 4 Manifest에 없는 도구는 부를 수 없다
-FAIL 5 권한이 모자란 사용자(finance.viewer)는 거절한다
+FAIL 5 권한이 모자란 사용자(user-viewer)는 거절한다
 FAIL 6 Agent 코드가 모델을 직접 부르지 않는다
 2/6
 ```
@@ -374,8 +365,8 @@ def rejects_missing_token():
 
 def runs_once():
     before = world.model_calls
-    send({**ask, "token": "token-analyst"})
-    send({**ask, "token": "token-analyst"})
+    send({**ask, "token": "token-demo"})
+    send({**ask, "token": "token-demo"})
     return world.model_calls - before == 1                  # 표의 3번 행
 ```
 

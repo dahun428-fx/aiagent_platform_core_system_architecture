@@ -1,6 +1,6 @@
 """플랫폼 바깥의 ERP와 모델을 흉내 낸 가짜 구현(fake). 모든 단계가 같은 world를 씁니다."""
 ERP_PASSWORD = "erp-s3cret"
-INVOICES = {"INV-2048": {"vendor": "한빛상사", "amount": 12400000, "due": "2026-11-30"}}
+INVOICES = {"INV-2026-001": {"vendor": "한빛상사", "amount": 1250000, "due": "2026-12-31"}}
 model_calls = 0
 
 

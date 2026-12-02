@@ -167,17 +167,22 @@
 <tr>
 <td>Agent 호출 API(동기), 테넌트 비교, 멱등성, Problem Details</td>
 <td>실행</td>
-<td>로컬 mock, 적합성 C3~C6</td>
+<td>스켈레톤(<code>make skeleton</code> 3단계), 로컬 mock, 적합성 C3~C6</td>
 </tr>
 <tr>
-<td>목록·상태 조회·취소·이벤트·승인 API</td>
+<td>결과 조회, Agent Card 조회</td>
+<td>실행</td>
+<td>스켈레톤 <code>GET /v1/agents/{agentId}/invocations/{invocationId}</code>, <code>GET /v1/agents/{agentId}</code></td>
+</tr>
+<tr>
+<td>목록·취소·이벤트·승인 API</td>
 <td>계약</td>
 <td><code>contracts/agent-gateway.openapi.json</code>. 로컬 mock은 501</td>
 </tr>
 <tr>
-<td>회사 IdP의 토큰 검증</td>
-<td>정의</td>
-<td>로컬 mock은 고정 토큰 <code>Bearer mock-user</code>만 받습니다</td>
+<td>토큰 검증(RFC 9068 JWT, JWKS)</td>
+<td>실행</td>
+<td>스켈레톤의 IdP stub <code>impl/identity/idp.py</code>. 회사 IdP 연동은 정의 단계이고, 로컬 mock은 고정 토큰 <code>Bearer mock-user</code>만 받습니다</td>
 </tr>
 </tbody>
 </table></div>
@@ -222,7 +227,7 @@
 <p class="part">예시: 청구서 요약 Agent</p>
 
 <h2 id="사례-조건">사례 조건</h2>
-<p>재무팀 사용자가 업무 앱에서 청구서 <code>INV-2048</code>의 요약을 요청하고, 응답이 늦어 앱이 같은 요청을 재전송하는 경우입니다. 이 예시에서는 Agent Platform APIs가 호출자를 확인하고 재전송을 한 번으로 처리하는 과정을 요청·응답 원문으로 봅니다. 역할과 값은 <a href="docs--onboarding--02-big-picture.html">예시 구성</a>과 같습니다.</p>
+<p><code>user-demo</code>가 업무 앱에서 청구서 <code>INV-2026-001</code>의 요약을 요청하고, 응답이 늦어 앱이 같은 요청을 재전송하는 경우입니다. 이 예시에서는 Agent Platform APIs가 호출자를 확인하고 재전송을 한 번으로 처리하는 과정을 요청·응답 원문으로 봅니다. 값은 <a href="docs--onboarding--02-big-picture.html">예시 구성</a>과 같고, 응답은 모두 스켈레톤에서 실제로 받은 값입니다.</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
@@ -233,23 +238,23 @@
 <tbody>
 <tr>
 <td>호출자</td>
-<td>재무팀 사용자 <code>finance.analyst</code> (<code>agents.invoke</code> <code>models.invoke</code> <code>tools.read</code> <code>tools.write</code>)</td>
+<td><code>user-demo</code> (<code>agents.invoke</code> <code>models.invoke</code> <code>tools.read</code>)</td>
 </tr>
 <tr>
 <td>Agent</td>
-<td><code>invoice-summary</code> <code>1.2.0</code>, <code>requiredScopes</code>: <code>agents.invoke</code> <code>models.invoke</code> <code>tools.read</code></td>
+<td><code>invoice-summary</code> 1.0.0</td>
 </tr>
 <tr>
 <td>테넌트</td>
-<td><code>finance</code></td>
+<td><code>tenant-demo</code></td>
 </tr>
 <tr>
 <td>입력</td>
-<td><code>"청구서 INV-2048 요약해 줘"</code></td>
+<td><code>"청구서 INV-2026-001 요약해 줘"</code></td>
 </tr>
 <tr>
 <td>데이터 분류</td>
-<td><code>confidential</code></td>
+<td><code>internal</code></td>
 </tr>
 <tr>
 <td>상황</td>
@@ -258,51 +263,40 @@
 </tbody>
 </table></div>
 <h2 id="요청과-응답">요청과 응답</h2>
-<p>업무 앱이 보낸 요청입니다.</p>
+<p>업무 앱이 보낸 요청입니다. 본문은 <code>examples/fixtures/invocation.json</code>에 입력만 바꾼 것입니다.</p>
 <p class="kind example" data-kind="example">예시</p>
 
 <pre><code class="language-text">POST /v1/agents/invoice-summary/invocations
-Authorization: Bearer &lt;회사 IdP가 발급한 access token&gt;
-traceparent: 00-&lt;trace-id&gt;-&lt;span-id&gt;-01
+Authorization: Bearer &lt;IdP가 user-demo에게 발급한 access token (RFC 9068 JWT)&gt;
 Idempotency-Key: &lt;재전송 요청을 식별하는 키&gt;
 </code></pre>
 <pre><code class="language-json">{
-  &quot;input&quot;: {&quot;type&quot;: &quot;message&quot;, &quot;content&quot;: &quot;청구서 INV-2048 요약해 줘&quot;},
-  &quot;context&quot;: {&quot;tenantId&quot;: &quot;finance&quot;, &quot;dataClassification&quot;: &quot;confidential&quot;},
-  &quot;execution&quot;: {&quot;mode&quot;: &quot;sync&quot;, &quot;timeoutMs&quot;: 30000}
+  &quot;input&quot;: {&quot;type&quot;: &quot;message&quot;, &quot;content&quot;: &quot;청구서 INV-2026-001 요약해 줘&quot;},
+  &quot;context&quot;: {&quot;tenantId&quot;: &quot;tenant-demo&quot;, &quot;dataClassification&quot;: &quot;internal&quot;},
+  &quot;execution&quot;: {&quot;mode&quot;: &quot;sync&quot;, &quot;timeoutMs&quot;: 5000}
 }
 </code></pre>
-<p>앱이 받은 응답과, 같은 입력을 로컬 mock에 보냈을 때의 실제 응답입니다. 필드 구성은 같고 <code>agentVersion</code>과 <code>output.content</code>가 다릅니다.</p>
-<p class="kind example" data-kind="example">예시</p>
+<p>스켈레톤이 돌려준 응답입니다. 같은 키로 재전송한 두 번째 요청도 <code>invocationId</code>까지 똑같은 응답을 받았습니다.</p>
+<p class="kind run" data-kind="run" data-boundary="skeleton">실행 결과 · 스켈레톤 로컬 스택(make skeleton)</p>
 
 <pre><code class="language-json">{
-  &quot;invocationId&quot;: &quot;inv-…&quot;,
-  &quot;agentVersion&quot;: &quot;1.2.0&quot;,
+  &quot;invocationId&quot;: &quot;inv-1b0e281256434f7b91ff38db2a20d18a&quot;,
+  &quot;agentVersion&quot;: &quot;1.0.0&quot;,
   &quot;status&quot;: &quot;succeeded&quot;,
-  &quot;output&quot;: {&quot;type&quot;: &quot;message&quot;, &quot;content&quot;: &quot;한빛상사 2026년 10월분 청구서(INV-2048)입니다. 합계 12,400,000원, 납기 11월 30일입니다.&quot;},
-  &quot;traceparent&quot;: &quot;00-…-…-01&quot;,
+  &quot;output&quot;: {&quot;type&quot;: &quot;message&quot;, &quot;content&quot;: &quot;mock:거래처 한빛상사 / 합계 1,250,000원 / 지급 상태 미지급&quot;},
+  &quot;traceparent&quot;: &quot;00-df833beb25709006ddcbd20c56360f6e-26616cdbba8cb338-01&quot;,
   &quot;routeDecisionId&quot;: &quot;route-self-hosted&quot;,
-  &quot;usage&quot;: {&quot;inputTokens&quot;: 412, &quot;outputTokens&quot;: 58}
-}
-</code></pre>
-<p class="kind run" data-kind="run" data-boundary="local">실행 결과 · 내 PC의 로컬 mock</p>
-
-<pre><code class="language-json">{
-  &quot;invocationId&quot;: &quot;inv-9946215c02f347bd8ba5de71ca079905&quot;,
-  &quot;agentVersion&quot;: &quot;0.1.0&quot;,
-  &quot;status&quot;: &quot;succeeded&quot;,
-  &quot;output&quot;: {&quot;type&quot;: &quot;message&quot;, &quot;content&quot;: &quot;mock:Summarize the invoice: tool:청구서 INV-2048 요약해 줘&quot;},
-  &quot;traceparent&quot;: &quot;00-d0f1038087eb42d6b187b4c8ba5caa2a-ae9b01ef32f942d6-01&quot;,
-  &quot;routeDecisionId&quot;: &quot;route-self-hosted&quot;,
-  &quot;usage&quot;: {&quot;inputTokens&quot;: 7, &quot;outputTokens&quot;: 7}
+  &quot;usage&quot;: {&quot;inputTokens&quot;: 24, &quot;outputTokens&quot;: 9}
 }
 </code></pre>
 <ul>
-<li><code>routeDecisionId</code>가 <code>route-self-hosted</code>입니다. 데이터 분류가 <code>confidential</code>이라 회사 안 모델로 갔습니다.</li>
-<li>로컬 mock의 도구와 모델은 받은 글 앞에 <code>tool:</code>, <code>mock:</code>을 붙여 돌려주는 mock이라 실제 요약은 나오지 않습니다.</li>
+<li><code>agentVersion</code>: 경로에 버전을 적지 않았으므로 Registry의 최신 버전 1.0.0이 실행됐습니다.</li>
+<li><code>output.content</code>: 스켈레톤의 모델은 가짜 구현(fake)이라 앞에 <code>mock:</code>이 붙습니다. 지급 기한이 빠져 있는데, 이것이 <a href="docs--onboarding--18-agent-evaluation.html">Agent Evaluation</a>이 찾아내는 1.0.0의 결함입니다.</li>
+<li><code>routeDecisionId</code>: 모델 경로가 고른 모델입니다. 정책에 따라 자체 호스팅 모델로 갔습니다.</li>
+<li><code>invocationId</code>, <code>traceparent</code>: 실행할 때마다 달라집니다.</li>
 </ul>
 <h2 id="처리-단계">처리 단계</h2>
-<p>위 요청이 Agent Platform APIs에서 거치는 확인과, 그 확인에 쓰인 이 요청의 값입니다.</p>
+<p>위 요청이 Agent Platform APIs에서 거치는 확인과, 그 확인에 쓰인 이 요청의 값입니다. 순서는 <code>impl/platform_api.py</code>의 처리 순서입니다.</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
@@ -316,26 +310,26 @@ Idempotency-Key: &lt;재전송 요청을 식별하는 키&gt;
 <tr>
 <td>1</td>
 <td>인증</td>
-<td>IdP가 발급한 토큰</td>
-<td>호출자 <code>finance.analyst</code>, 테넌트 <code>finance</code></td>
+<td>IdP의 JWKS로 서명·발급자·대상·만료 검증</td>
+<td>호출자 <code>user-demo</code>, 테넌트 <code>tenant-demo</code></td>
 </tr>
 <tr>
 <td>2</td>
-<td>Agent 조회</td>
-<td>경로의 <code>invoice-summary</code></td>
-<td>Registry의 고정 버전 <code>1.2.0</code></td>
+<td>테넌트 인가</td>
+<td>본문 <code>tenantId</code> <code>tenant-demo</code> = 토큰의 <code>tenant_id</code></td>
+<td>통과</td>
 </tr>
 <tr>
 <td>3</td>
-<td>테넌트 인가</td>
-<td>본문 <code>tenantId</code> <code>finance</code> = 토큰의 테넌트</td>
+<td>scope 확인</td>
+<td>토큰에 <code>agents.invoke</code> 있음</td>
 <td>통과</td>
 </tr>
 <tr>
 <td>4</td>
-<td>scope 확인</td>
-<td><code>requiredScopes</code> 3개를 호출자가 모두 가짐</td>
-<td>통과</td>
+<td>Agent 조회</td>
+<td>Registry에서 <code>invoice-summary</code> 조회</td>
+<td>최신 버전 1.0.0</td>
 </tr>
 <tr>
 <td>5</td>
@@ -347,59 +341,73 @@ Idempotency-Key: &lt;재전송 요청을 식별하는 키&gt;
 <td>6</td>
 <td>재전송</td>
 <td>같은 키, 같은 내용</td>
-<td>저장된 결과를 반환. Agent 실행 0회</td>
+<td>저장된 결과를 반환. Agent는 다시 실행되지 않습니다</td>
 </tr>
 </tbody>
 </table></div>
 <h2 id="실패-사례">실패 사례</h2>
-<p>같은 요청에서 조건 하나만 바꿨을 때의 결과입니다.</p>
+<p>같은 요청에서 조건 하나만 바꿨을 때 스켈레톤이 돌려준 응답입니다. 모두 RFC 9457 Problem Details 형식이고, <code>detail</code>은 응답 원문 그대로입니다.</p>
+<p class="kind run" data-kind="run" data-boundary="skeleton">실행 결과 · 스켈레톤 로컬 스택(make skeleton)</p>
+
 <div class="table-wrap"><table>
 <thead>
 <tr>
 <th>바꾼 조건</th>
 <th>응답</th>
+<th><code>detail</code></th>
 <th>멈춘 곳</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td>앱이 <code>Authorization</code>을 붙이지 않음</td>
-<td>401</td>
+<td><code>Authorization</code>을 붙이지 않음</td>
+<td>401 <code>UNAUTHENTICATED</code></td>
+<td><code>Bearer access token is required</code></td>
 <td>1 인증. Agent 코드는 실행되지 않습니다</td>
 </tr>
 <tr>
-<td>본문 <code>tenantId</code>를 <code>hr</code>로 적음</td>
-<td>403</td>
-<td>3 테넌트 인가</td>
+<td>본문 <code>tenantId</code>를 <code>tenant-other</code>로 적음</td>
+<td>403 <code>FORBIDDEN</code></td>
+<td><code>Token tenant does not match the request</code></td>
+<td>2 테넌트 인가</td>
 </tr>
 <tr>
-<td>호출자가 <code>finance.viewer</code> (<code>agents.invoke</code>만 가짐)</td>
-<td>403</td>
-<td>4 scope 확인</td>
+<td>호출자를 <code>user-viewer</code>로 바꿈</td>
+<td>403 <code>FORBIDDEN</code></td>
+<td><code>Token lacks agents.invoke scope</code></td>
+<td>3 scope 확인</td>
 </tr>
 <tr>
-<td>같은 키로 입력을 <code>"청구서 INV-9999 요약해 줘"</code>로 바꿈</td>
+<td>경로를 등록되지 않은 <code>my-message-agent</code>로 바꿈</td>
+<td>404 <code>NOT_FOUND</code></td>
+<td><code>Agent is not registered</code></td>
+<td>4 Agent 조회</td>
+</tr>
+<tr>
+<td>같은 키로 입력을 <code>"청구서 INV-2026-002 요약해 줘"</code>로 바꿈</td>
 <td>409 <code>CONFLICT</code></td>
+<td><code>Idempotency key reused for different request</code></td>
 <td>5 멱등성</td>
 </tr>
 <tr>
 <td><code>Idempotency-Key</code>를 빼고 보냄</td>
 <td>422 <code>VALIDATION_ERROR</code></td>
+<td><code>Idempotency-Key is required</code></td>
 <td>요청 검증</td>
 </tr>
 </tbody>
 </table></div>
-<p>본문의 테넌트가 토큰과 다를 때 로컬 mock이 실제로 돌려주는 403입니다.</p>
-<p class="kind run" data-kind="run" data-boundary="local">실행 결과 · 내 PC의 로컬 mock</p>
+<p>본문의 테넌트가 토큰과 다를 때 받은 응답 전체입니다.</p>
+<p class="kind run" data-kind="run" data-boundary="skeleton">실행 결과 · 스켈레톤 로컬 스택(make skeleton)</p>
 
-<pre><code class="language-json">{&quot;type&quot;: &quot;about:blank&quot;, &quot;title&quot;: &quot;FORBIDDEN&quot;, &quot;status&quot;: 403, &quot;detail&quot;: &quot;Tenant assertion does not match authenticated identity&quot;, &quot;code&quot;: &quot;FORBIDDEN&quot;, &quot;traceId&quot;: &quot;…&quot;}
+<pre><code class="language-json">{&quot;type&quot;: &quot;about:blank&quot;, &quot;title&quot;: &quot;FORBIDDEN&quot;, &quot;status&quot;: 403, &quot;detail&quot;: &quot;Token tenant does not match the request&quot;, &quot;code&quot;: &quot;FORBIDDEN&quot;, &quot;traceId&quot;: &quot;e4280f62f4c342ca9b85f444d897d95c&quot;}
 </code></pre>
 <h2 id="직접-해-보기">직접 해 보기</h2>
 <div class="sim" data-sim="request"></div>
 
 <ol class="mission">
 <li>토큰을 빼고 보내 보세요. 어느 단계에서 멈추나요.</li>
-<li>권한이 모자란 사용자(<code>finance.viewer</code>)로 보내면 Agent 코드가 실행되나요.</li>
+<li>권한이 모자란 사용자(<code>user-viewer</code>)로 보내면 Agent 코드가 실행되나요.</li>
 </ol>
 
 <details class="more">
@@ -410,7 +418,7 @@ Idempotency-Key: &lt;재전송 요청을 식별하는 키&gt;
 <li>같은 키에 다른 내용을 실으면 어떻게 되나요.</li>
 </ol>
 </details>
-<p><strong>내 PC에서 해 보기</strong> <a href="docs--onboarding--07-hands-on.html">로컬 환경 구성 및 호출 실습</a>의 실습 2가 이 요청을 그대로 보내 봅니다. 이 장의 응답을 그대로 재현하려면 <a href="docs--onboarding--15-agent-tools.html">Agent Tools</a>의 명령을 씁니다.</p>
+<p><strong>내 PC에서 해 보기</strong> 저장소 루트에서 <code>make skeleton</code>을 실행하면 3번째 줄(Agent 호출)이 이 장의 정상 호출과 404를 확인합니다. 실패 사례 표의 응답은 <code>impl/tests/test_guide_examples.py</code>가 같은 스택에 같은 요청을 보내 확인합니다. PostgreSQL이 필요합니다(<a href="docs--onboarding--07-hands-on.html">로컬 환경 구성</a>).</p>
 <h2 id="코드로-보기-agent-platform-apis를-붙인다">코드로 보기: Agent Platform APIs를 붙인다</h2>
 <p>앞에서 설명한 Agent Platform APIs의 핵심 동작을 열 줄 남짓한 코드로 직접 짜 봅니다. <a href="docs--onboarding--02-big-picture.html">Core Systems 지도</a>의 출발점 코드에 첫 조각을 붙이는 단계입니다.</p>
 <div class="stack build" role="img" aria-label="Core System 조각 10개 중 1개를 붙였습니다"><div class="s-api new"><b>Agent Platform APIs</b><small>방금 붙임 · 정문</small></div><div class="s-tools"><b>Agent Tools</b><small>도구 경로</small></div><div class="s-identity"><b>Agent Identity</b><small>누구 권한으로</small></div><div class="s-gateway"><b>Agent Gateway</b><small>모델로 가는 길목</small></div><div class="s-runtime"><b>Agent Runtime</b><small>실행과 기억</small></div><div class="s-factory"><b>Agent Factory</b><small>등록과 검사</small></div><div class="s-obs"><b>Agent Observability</b><small>기록</small></div><div class="s-eval"><b>Agent Evaluation</b><small>채점</small></div><div class="s-tuning"><b>Agent Tuning</b><small>고쳐서 다시</small></div><div class="s-app"><b>AI Platform Applications</b><small>쓰는 화면</small></div></div>
@@ -418,9 +426,9 @@ Idempotency-Key: &lt;재전송 요청을 식별하는 키&gt;
 
 <h3 id="agent-platform-apis가-없을-때">Agent Platform APIs가 없을 때</h3>
 <p>출발점의 Agent는 <code>invoke(request)</code>로 요청을 직접 받기 때문에, 다음 호출이 모두 그대로 실행됩니다.</p>
-<pre><code class="language-python">agent.invoke({&quot;content&quot;: &quot;청구서 INV-2048 요약해 줘&quot;})              # 보낸 사람이 없어도 요약이 나갑니다
-agent.invoke({&quot;content&quot;: &quot;청구서 INV-2048 요약해 줘&quot;, &quot;key&quot;: &quot;k1&quot;})
-agent.invoke({&quot;content&quot;: &quot;청구서 INV-2048 요약해 줘&quot;, &quot;key&quot;: &quot;k1&quot;})  # 같은 요청인데 모델을 또 부릅니다
+<pre><code class="language-python">agent.invoke({&quot;content&quot;: &quot;청구서 INV-2026-001 요약해 줘&quot;})              # 보낸 사람이 없어도 요약이 나갑니다
+agent.invoke({&quot;content&quot;: &quot;청구서 INV-2026-001 요약해 줘&quot;, &quot;key&quot;: &quot;k1&quot;})
+agent.invoke({&quot;content&quot;: &quot;청구서 INV-2026-001 요약해 줘&quot;, &quot;key&quot;: &quot;k1&quot;})  # 같은 요청인데 모델을 또 부릅니다
 </code></pre>
 <h3 id="enter가-하는-일">enter()가 하는 일</h3>
 <p>진입 함수 <code>enter()</code>가 하는 일을 먼저 말로 적으면 네 갈래입니다.</p>
@@ -438,7 +446,7 @@ agent.invoke({&quot;content&quot;: &quot;청구서 INV-2048 요약해 줘&quot;,
 <p class="kind example" data-kind="example">예시</p>
 
 <pre><code class="language-python"># examples/build/step1/mini_platform.py
-USERS = {&quot;token-analyst&quot;: &quot;finance.analyst&quot;, &quot;token-viewer&quot;: &quot;finance.viewer&quot;}  # 회사 IdP를 흉내 낸 가짜 사용자 목록(토큰 -&gt; 역할)
+USERS = {&quot;token-demo&quot;: &quot;user-demo&quot;, &quot;token-viewer&quot;: &quot;user-viewer&quot;}  # 회사 IdP를 흉내 낸 가짜 사용자 목록(토큰 -&gt; 사용자)
 done = {}  # 요청 번호 -&gt; (내용, 결과)
 
 
@@ -488,7 +496,7 @@ def enter(request, agent):
 </tr>
 <tr>
 <td>2</td>
-<td>번호 <code>k1</code>, <code>finance.analyst</code>의 토큰</td>
+<td>번호 <code>k1</code>, <code>user-demo</code>의 토큰</td>
 <td>④ ⑤</td>
 <td><code>{'status': 200, 'output': '요약: 한빛상사 …'}</code></td>
 <td><code>k1</code></td>
@@ -504,7 +512,7 @@ def enter(request, agent):
 </tr>
 <tr>
 <td>4</td>
-<td>번호 <code>k1</code>, 내용만 <code>INV-9999</code></td>
+<td>번호 <code>k1</code>, 내용만 <code>INV-2026-002</code></td>
 <td>② ③</td>
 <td><code>{'status': 409}</code></td>
 <td><code>k1</code></td>
@@ -518,9 +526,9 @@ def enter(request, agent):
 
 <pre><code class="language-diff"> # examples/build/step0/agent.py  →  examples/build/step1/agent.py
 -def invoke(request):
--    invoice_id = re.search(r&quot;INV-\d+&quot;, request[&quot;content&quot;]).group()
+-    invoice_id = re.search(r&quot;INV-\d{4}-\d{3}&quot;, request[&quot;content&quot;]).group()
 +def handle(content):
-+    invoice_id = re.search(r&quot;INV-\d+&quot;, content).group()
++    invoice_id = re.search(r&quot;INV-\d{4}-\d{3}&quot;, content).group()
      invoice = world.erp_read(ERP_PASSWORD, invoice_id)
 -    summary = world.model(f&quot;{invoice['vendor']} {invoice['amount']:,}원, 납기 {invoice['due']}&quot;)
 -    return {&quot;status&quot;: 200, &quot;output&quot;: summary}
@@ -531,12 +539,12 @@ def enter(request, agent):
 <p>같은 검사 여섯 개를 다시 돌린 결과입니다(<code>python examples/build/check.py step1</code>).</p>
 <p class="kind run" data-kind="run" data-boundary="local">실행 결과 · 내 PC의 로컬 mock</p>
 
-<pre><code class="language-text">응답 {'status': 200, 'output': '요약: 한빛상사 12,400,000원, 납기 2026-11-30'}
+<pre><code class="language-text">응답 {'status': 200, 'output': '요약: 한빛상사 1,250,000원, 납기 2026-12-31'}
 PASS 1 토큰 없는 요청은 거절한다
 PASS 2 같은 요청이 두 번 와도 한 번만 실행한다
 FAIL 3 Agent 코드에 ERP 비밀번호가 없다
 FAIL 4 Manifest에 없는 도구는 부를 수 없다
-FAIL 5 권한이 모자란 사용자(finance.viewer)는 거절한다
+FAIL 5 권한이 모자란 사용자(user-viewer)는 거절한다
 FAIL 6 Agent 코드가 모델을 직접 부르지 않는다
 2/6
 </code></pre>
@@ -549,8 +557,8 @@ FAIL 6 Agent 코드가 모델을 직접 부르지 않는다
 
 def runs_once():
     before = world.model_calls
-    send({**ask, &quot;token&quot;: &quot;token-analyst&quot;})
-    send({**ask, &quot;token&quot;: &quot;token-analyst&quot;})
+    send({**ask, &quot;token&quot;: &quot;token-demo&quot;})
+    send({**ask, &quot;token&quot;: &quot;token-demo&quot;})
     return world.model_calls - before == 1                  # 표의 3번 행
 </code></pre>
 <h3 id="실제-플랫폼과의-대응">실제 플랫폼과의 대응</h3>

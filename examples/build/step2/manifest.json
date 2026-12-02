@@ -1,1 +1,1 @@
-{"id": "invoice-summary", "tools": ["tool-erp-read"]}
+{"id": "invoice-summary", "tools": ["invoice-lookup"]}
