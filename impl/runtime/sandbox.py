@@ -52,8 +52,8 @@ class ProcessAgent:
         if proc and proc.poll() is None:
             return proc
         env = {k: os.environ[k] for k in PASS_ENV if k in os.environ}
-        env.update(PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
-        proc = subprocess.Popen([sys.executable, "-I", str(WORKER)], cwd=self.workdir, env=env, stdin=subprocess.PIPE,
+        # -I는 PYTHON* 환경 변수를 무시하므로 바이트코드 끄기는 -B로, 입출력 인코딩은 worker가 직접 UTF-8로 맞춘다.
+        proc = subprocess.Popen([sys.executable, "-I", "-B", str(WORKER)], cwd=self.workdir, env=env, stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8")
         self.shared["proc"] = proc
         timer = threading.Timer(START_WAIT_S, proc.kill)
