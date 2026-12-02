@@ -2,6 +2,8 @@
 
 [구현 로드맵](../docs/implementation-roadmap.md)의 조각을 실제 서비스로 만드는 코드다. 표준 패키지와 버전을 따로 매기며(`impl/VERSION`), 표준 패키지 ZIP과 checksums에는 포함하지 않는다.
 
+층 폴더마다 `README.md`(역할, 파일, 의존 허용, 테스트)가 있고, 층 사이 import 규칙은 [`layers.json`](layers.json) 한 곳에 있다. AI 코딩 도구용 안내는 저장소 루트의 [AGENTS.md](../AGENTS.md)다.
+
 ## 지금까지의 조각: S0 걷는 뼈대, S0b 시나리오 화면, S1 권한 거부, S2 timeout, S3 오류 매핑·읽기 재시도, S4 보호 장치, S5 도구 경로·멱등성, S6a 쓰기·승인·unknown_outcome, S6b 동시 실행
 
 Agent Gateway의 모델 경로와 도구 경로를 각각 별도 HTTP 서비스로 분리했다.
