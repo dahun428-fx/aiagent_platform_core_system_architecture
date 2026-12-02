@@ -33,7 +33,7 @@ from google.protobuf.json_format import MessageToDict, ParseDict, ParseError
 from psycopg.types.json import Jsonb
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from common import DATABASE_ENV, JsonHandler, TooLarge, load_ref, serve  # noqa: E402
+from common import DATABASE_ENV, JsonHandler, TooLarge, call_json, load_ref, serve  # noqa: E402
 from factory import package  # noqa: E402
 
 ref = load_ref()
@@ -183,10 +183,23 @@ class Registry:
 
 
 # HTTP 서버를 만든다. port 0이면 OS가 빈 포트를 골라 준다.
-# packages_dir가 있으면 Agent 패키지를 받는다(POST /v1/packages). known_tools는 패키지가 요청해도 되는 도구 이름들.
-def make_server(database_url, port=0, packages_dir=None, known_tools=()):
+# packages_dir가 있으면 Agent 패키지를 받는다(POST /v1/packages). 패키지가 요청해도 되는 도구는
+# Agent Gateway 도구 경로의 도구 등록 목록(GET <tool_route_url>/v1/tools)이다.
+def make_server(database_url, port=0, packages_dir=None, tool_route_url=None):
     registry = Registry(database_url)
     store = package.PackageStore(packages_dir) if packages_dir else None
+
+    # 도구 경로에 지금 등록된 도구 이름들. 닿지 않으면 검사할 수 없으므로 503(받지 않는다).
+    def known_tools():
+        if not tool_route_url:
+            return set()
+        try:
+            status, _, tools = call_json("GET", tool_route_url.rstrip("/") + "/v1/tools", timeout=2)
+        except (TimeoutError, ConnectionError):
+            status = None
+        if status != 200:
+            raise ref.Fault(503, "UPSTREAM_UNAVAILABLE", "Tool registry unreachable")
+        return {t["toolId"] for t in tools}
 
     class Handler(JsonHandler):
         # 받은 traceparent를 성공 응답 헤더에 돌려주고, 오류면 Problem Details(RFC 9457)에 trace id를 담는다.
@@ -252,7 +265,7 @@ def make_server(database_url, port=0, packages_dir=None, known_tools=()):
         # shortcut: 저장소와 DB를 한 트랜잭션으로 묶지 않는다. 넣은 뒤 등록이 실패하면 zip만 남고, 그 버전은 다시 올릴 수 없다.
         def post_package(self):
             data = self.read_body(package.MAX_PACKED)
-            found = package.inspect(data, known_tools)
+            found = package.inspect(data, known_tools())
             card = found["card"]
             if registry.get(card["name"], card["version"]) is not None or not store.put(card["name"], card["version"], data):
                 raise ref.Fault(409, "CONFLICT", "Agent version already registered")
@@ -296,10 +309,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--packages", help="Agent 패키지 저장소 폴더. 주면 POST /v1/packages를 받는다")
-    parser.add_argument("--tools", default="", help="패키지가 요청해도 되는 도구 이름(쉼표로 구분)")
+    parser.add_argument("--tool-route", help="도구 등록 목록을 읽을 Agent Gateway 도구 경로")
     args = parser.parse_args()
     if not os.environ.get(DATABASE_ENV):
         sys.exit(f"{DATABASE_ENV} is required")
-    server = make_server(os.environ[DATABASE_ENV], args.port, args.packages, [t for t in args.tools.split(",") if t])
+    server = make_server(os.environ[DATABASE_ENV], args.port, args.packages, args.tool_route)
     print(server.server_address[1], flush=True)
     server.serve_forever()

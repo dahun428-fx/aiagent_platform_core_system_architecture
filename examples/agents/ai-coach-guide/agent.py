@@ -21,8 +21,11 @@ class AiCoachGuide:
     def with_settings(self, settings):
         return AiCoachGuide(settings["instruction"])
 
+    # 자료 검색(kb-search: 이 Agent의 knowledge/ 자료만 찾는다) → 찾은 자료와 질문을 모델에 보내 답을 받는다.
     def handle(self, ctx, message):
-        answer = ctx.generate(self.instruction + "\n\n질문: " + message["content"])
+        question = message["content"]
+        found = ctx.call_tool("kb-search", "1.0.0", {"query": question})
+        answer = ctx.generate(f"{self.instruction}\n\n자료:\n{found}\n\n질문: {question}")
         return {"type": "message", "content": answer}
 
 

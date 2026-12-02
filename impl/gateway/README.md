@@ -5,7 +5,7 @@
 ## 파일
 
 - `model_route.py`: 모델 경로(재시도, circuit breaker, rate limit).
-- `tool_route.py`: 도구 경로(등록된 도구, scope, 승인, 멱등성).
+- `tool_route.py`: 도구 경로(등록된 도구, scope, 승인, 멱등성). 도구 등록 API `GET/POST /v1/tools`(등록은 내부 서명, PostgreSQL `tool_registry`). 검색 도구(`kind: retrieval`)는 knowledgeId를 호출한 Agent로 정하고 문서마다 Guardrails rag 지점에 묻는다.
 - `ledger.py`: 도구 실행 기록(PostgreSQL `tool_effects`).
 
 ## 의존 허용

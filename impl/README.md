@@ -307,3 +307,21 @@ make devtools                  # DevTools 화면: 10단계, Agent 버전·평가
 - Agent 코드가 예외를 내면 그 호출만 500 `Agent adapter failed`, 프로세스가 죽으면 다음 호출에서 새로 띄운다. 호출의 deadline이 지나면 프로세스를 끈다.
 - 프로세스 하나는 한 번에 호출 하나만 처리한다. 격리는 1단계다(파일 시스템·네트워크는 아직 막지 않음, 컨테이너/microVM으로 바꿀 자리).
 - 튜닝(`POST /v1/deployments`)은 이미 한 번 불려 Runtime에 올라온 버전에만 할 수 있다.
+
+## 검색 도구 kb-search와 도구 등록 API (U4)
+
+Agent 패키지의 `knowledge/*.md` 자료를 push 때 검색 서비스에 넣고, Agent는 `ctx.call_tool("kb-search", "1.0.0", {"query": ...})`로 **자기 자료만** 찾는다.
+
+```
+push ─→ Platform APIs ─→ Registry 등록(201) ─→ knowledge/*.md를 제목마다 조각 ─→ 검색 서비스 PUT /v1/collections/<Agent>  (서명, 통째로 바꿈)
+Agent ctx.call_tool("kb-search") ─→ Runtime ─→ 도구 경로: 등록된 도구인가, scope, 정책 자원
+                                              └→ retrieval-request(knowledgeId = 호출한 Agent) ─→ 검색 서비스 POST /v1/retrievals (서명)
+                                                   tenant·분류·허용 주체로 거르고 키워드 점수
+                                              ←─ 문서마다 Guardrails rag 지점(위 분류 초과, 심긴 지시) → 걸린 문서는 뺀다
+                                              ←─ "[1] 내용 (출처: kb://<Agent>/knowledge/<파일>#<조각>)" 또는 "검색 결과 없음"
+```
+
+- **도구 등록 API.** 도구 경로 `GET /v1/tools`(목록, upstream 주소는 빼고), `POST /v1/tools`(내부 서명 = 플랫폼 운영자, tool-descriptor + `endpoint` + `kind`). 두 worker가 PostgreSQL `tool_registry`를 같이 본다. 스택은 뜰 때 kb-search를 등록한다.
+- Registry는 push된 패키지가 요청한 도구를 이 목록으로 검사한다(U2의 고정 목록을 대신함).
+- shortcut: 정책 서비스가 없어서, push로 올라온 버전은 검사를 통과한 Manifest 도구를 그 호출 정책의 `allowedResources`에 더한다.
+- shortcut: 검색은 키워드 겹침 점수다(벡터 검색으로 바꿀 자리). 컬렉션은 Agent마다 하나라 새 버전을 올리면 예전 버전도 새 자료를 본다.
