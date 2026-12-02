@@ -147,6 +147,14 @@ v1 평가(K8) ─ 실패 분류 missing-field:지급 기한 ─▶ 후보 설정
 
 v1(0.4)은 지시문이 지급 기한을 빠뜨려 요약 과제 3개가 실패하고, 규칙으로 고친 1.1.0 후보는 5개 모두 통과해(1.0) 등록된다. 점수를 올리지 못한 후보는 Runtime에 배포는 됐어도 Registry에 오르지 않는다.
 
+## DevTools 화면 (K10)
+
+`make devtools`는 로컬 스택을 띄우고 브라우저에서 DevTools 화면(http://127.0.0.1:8710)을 연다. Agent 하나(`invoice-summary`)가 등록·호출·추적·평가·튜닝되는 과정을 표준 형식 그대로 한 화면에서 본다. 서버는 `impl/devtools/server.py`, 화면은 `impl/devtools/index.html` 한 장이다.
+
+- 관통 시나리오 10단계: 단계 정의(층·섹션·표준)를 보여 주고, `10단계 확인`은 새 스택에서 `make skeleton`과 같은 확인을 돌려 초록·빨강을 채운다.
+- Agent 버전: Registry의 모든 Agent Card 버전(`GET /v1/agents/<name>/versions`)과 버전마다 저장된 평가 결과. `평가 실행`은 기본 버전을 golden dataset으로 평가해 저장하고, `튜닝 한 바퀴`는 평가 → 후보 → 재평가 → 등록 게이트를 돌려 과제별 결과, 후보 설정, 게이트 판정을 보여 준다.
+- 호출해 보기: 입력(예시 버튼: 조회 도구, 붙여 넣은 청구서, 심긴 지시, 기밀 출력)과 `Agent-Version`(비우면 최신)으로 정문 API를 부르고, 응답과 그 trace를 부모·자식 트리와 시간 막대로 보여 준다. span마다 `gen_ai.*`, `guardrail.*`, `error.type` 속성이 붙고, 막힌 span은 붉게 표시된다.
+
 ## Guardrails (K6)
 
 `impl/guardrails/guard.py`는 공통 검사 서비스 하나다. 집행 지점들이 모두 같은 API로 묻는다. 요청·응답 모양은 OPA Data API와 같아서(`POST /v1/data/guardrails/decision`, 본문 `{"input": …}`, 응답 `{"result": {"allow", "reasons"}}`), 나중에 OPA 사이드카로 바꿔도 집행 지점 코드는 그대로다. 엔진은 지금 결정적 규칙(문자열·정규식)이다.
@@ -207,6 +215,7 @@ make scenarios                 # 같은 시나리오를 터미널 표로 실행�
 make skeleton                  # 관통 시나리오 10단계가 어디까지 만들어졌는지 표로 본다
 make eval                      # golden dataset으로 invoice-summary를 평가하고 점수·실패 분류를 본다
 make tune                      # v1 평가 → v2 후보 → 재평가 → 등록 게이트를 한 바퀴 돌린다
+make devtools                  # DevTools 화면: 10단계, Agent 버전·평가, 호출 trace, 평가·튜닝
 ```
 
 `make demo` 화면은 열리자마자 모든 시나리오를 실행하고, 시나리오마다 요청, 기대값과 실제값 비교, trace id, 가짜 upstream 호출 횟수, 같은 trace id로 남은 감사 기록을 보여 준다. `다시 실행` 버튼으로 하나만, `모두 실행`으로 전부 다시 돌린다. 오른쪽 위가 `초록 N개, 빨강 0개`이면 통과다. Ctrl-C로 화면 서버와 스택을 함께 끈다.
@@ -261,3 +270,4 @@ make tune                      # v1 평가 → v2 후보 → 재평가 → 등�
 - Runtime의 후보 배포는 메모리에만 있어 Runtime을 다시 띄우면 사라진다. 등록된 버전의 설정을 배포 저장소에 남기고 Runtime이 받아 오는 일은 아직 없다.
 - 평가 결과의 `manifestDigest`는 Agent 폴더의 Manifest를 가리킨다. 같은 Manifest에 설정만 바꾼 후보는 digest가 같고 버전으로만 구분된다.
 - 새 버전을 등록하면 곧바로 모든 기본 호출이 그 버전으로 간다. 일부 트래픽만 보내는 canary나 되돌리기(rollback) 표시는 아직 없다.
+- DevTools 화면은 로컬 확인용이라 인증이 없고 127.0.0.1에만 바인딩한다. 호출은 `user-demo`, 평가·튜닝은 평가 계정으로 한다.
