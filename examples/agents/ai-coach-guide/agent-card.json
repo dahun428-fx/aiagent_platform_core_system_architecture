@@ -1,0 +1,59 @@
+{
+  "name": "ai-coach-guide",
+  "description": "사내 프로젝트 AI코치가 무엇이고 어떻게 쓰는지 질문에 답한다.",
+  "supportedInterfaces": [
+    {
+      "url": "http://127.0.0.1/a2a/ai-coach-guide",
+      "protocolBinding": "JSONRPC",
+      "protocolVersion": "1.0"
+    }
+  ],
+  "provider": {
+    "organization": "Agent Platform 예제",
+    "url": "https://example.com"
+  },
+  "version": "1.0.0",
+  "capabilities": {
+    "streaming": false,
+    "pushNotifications": false
+  },
+  "securitySchemes": {
+    "platformToken": {
+      "httpAuthSecurityScheme": {
+        "scheme": "Bearer",
+        "bearerFormat": "JWT"
+      }
+    }
+  },
+  "securityRequirements": [
+    {
+      "schemes": {
+        "platformToken": {
+          "list": [
+            "agents.invoke"
+          ]
+        }
+      }
+    }
+  ],
+  "defaultInputModes": [
+    "text/plain"
+  ],
+  "defaultOutputModes": [
+    "text/plain"
+  ],
+  "skills": [
+    {
+      "id": "explain-ai-coach",
+      "name": "AI코치 설명",
+      "description": "AI코치의 목적, 주요 기능, 사용 방법에 대한 질문에 자료를 근거로 답한다.",
+      "tags": [
+        "ai-coach",
+        "guide"
+      ],
+      "examples": [
+        "AI코치는 뭐 하는 서비스야?"
+      ]
+    }
+  ]
+}
