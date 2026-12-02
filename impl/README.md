@@ -325,3 +325,26 @@ Agent ctx.call_tool("kb-search") ─→ Runtime ─→ 도구 경로: 등록된 
 - Registry는 push된 패키지가 요청한 도구를 이 목록으로 검사한다(U2의 고정 목록을 대신함).
 - shortcut: 정책 서비스가 없어서, push로 올라온 버전은 검사를 통과한 Manifest 도구를 그 호출 정책의 `allowedResources`에 더한다.
 - shortcut: 검색은 키워드 겹침 점수다(벡터 검색으로 바꿀 자리). 컬렉션은 Agent마다 하나라 새 버전을 올리면 예전 버전도 새 자료를 본다.
+
+## 실제 모델 어댑터 (U5)
+
+기본(CI, 시나리오, 데모)은 가짜 모델이다. `make live`만 모델 경로 뒤 upstream을 Claude로 바꾼다.
+
+```
+Agent ctx.generate ─→ Runtime ─→ Agent Gateway 모델 경로 (서명, 권한, Guardrails 모델 지점, 재시도, circuit breaker, rate limit, 감사, span)
+                                   └→ upstream POST /v1/chat
+                                        가짜 모델  impl/fakes/fake_model.py          (기본: Stack())
+                                        Claude     impl/gateway/claude_upstream.py   (make live: Stack(model="claude"))
+                                                     └→ Anthropic Messages API (공식 SDK anthropic, claude-opus-5-5)
+```
+
+```sh
+ANTHROPIC_API_KEY=... make live                      # 예제 Agent를 push하고 기본 질문 하나
+ANTHROPIC_API_KEY=... make live Q="AI코치는 누가 써?"
+```
+
+- **키는 Gateway에만.** stack.py는 `ANTHROPIC_*` 환경 변수를 Claude upstream 프로세스에만 넘긴다. 모델 경로, Runtime, Agent 프로세스, 다른 서비스에는 없다(`test_live_model.py`가 각 프로세스 환경을 확인).
+- 모델 경로는 바뀌지 않는다. `--model`(span 이름)과 `--timeout-s`(upstream 대기 상한, 실제 모델은 60초)만 받는다. 앱은 `execution.timeoutMs`를 그만큼 길게 보낸다.
+- 상태 코드는 모델 경로의 재시도 규칙에 맞춘다: 연결 실패·429·5xx는 503(다시 시도), 키·요청 오류는 400(바로 끝). 오류 본문에 SDK 원문을 넣지 않는다. 거절(`refusal`)은 정해진 문구의 답이다.
+- 테스트는 네트워크를 쓰지 않는다: 가짜 SDK client와, `ANTHROPIC_BASE_URL`로 가리킨 가짜 Messages API 서버.
+- shortcut: 한 번에 한 답(스트리밍·대화 이력·도구 사용 없음), effort `low`와 답 길이 상한 고정. 모델 선택은 스택 단위다(정책의 provider별 모델 고르기는 아직 없다).

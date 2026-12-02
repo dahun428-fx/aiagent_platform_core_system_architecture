@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import threading
+import time
 import unittest
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +25,7 @@ IMPL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(IMPL))
 sys.path.insert(0, str(IMPL / "gateway"))
 import claude_upstream  # noqa: E402
+import model_route  # noqa: E402
 from common import call_json, load_ref  # noqa: E402
 from identity import client as idp_client  # noqa: E402
 from stack import Stack  # noqa: E402
@@ -51,7 +53,7 @@ def message(blocks, stop_reason="end_turn", usage=(12, 5)):
 
 class ReplyTests(unittest.TestCase):
     def test_maps_text_and_usage(self):
-        messages = FakeMessages(message([("thinking", None), ("text", "첫 줄"), ("text", "둘째 줄")]))
+        messages = FakeMessages(message([("thinking", "내부 생각"), ("text", "첫 줄"), ("text", "둘째 줄")]))
         out = claude_upstream.reply(SimpleNamespace(messages=messages), [{"role": "user", "content": "질문"}])
         self.assertEqual(out, (200, {"content": "첫 줄\n둘째 줄", "usage": {"inputTokens": 12, "outputTokens": 5}}))
         call = messages.calls[0]
@@ -61,16 +63,17 @@ class ReplyTests(unittest.TestCase):
         self.assertNotIn("thinking", call)  # Opus 5.5는 thinking이 늘 켜져 있다. disabled나 budget은 400
 
     def test_refusal_is_an_answer_not_an_error(self):
-        out = claude_upstream.reply(SimpleNamespace(messages=FakeMessages(message([], "refusal"))),
+        out = claude_upstream.reply(SimpleNamespace(messages=FakeMessages(message([("text", "부분 답")], "refusal"))),
                                     [{"role": "user", "content": "x"}])
         self.assertEqual(out[0], 200)
         self.assertEqual(out[1]["content"], claude_upstream.REFUSED)
 
     def test_status_errors_keep_retry_meaning(self):
         import anthropic
-        request = anthropic._base_client.httpx.Request("POST", "https://api.invalid/v1/messages")
+        import httpx2  # anthropic SDK의 HTTP 라이브러리
+        request = httpx2.Request("POST", "https://api.invalid/v1/messages")
         for status, expect in ((529, 503), (500, 503), (429, 503), (401, 400), (400, 400)):
-            response = anthropic._base_client.httpx.Response(status, request=request, json={"error": {"message": FAKE_KEY}})
+            response = httpx2.Response(status, request=request, json={"error": {"message": FAKE_KEY}})
             error = anthropic.APIStatusError("boom " + FAKE_KEY, response=response, body=None)
             out = claude_upstream.reply(SimpleNamespace(messages=FakeMessages(error=error)), [{"role": "user", "content": "x"}])
             self.assertEqual(out[0], expect, status)
@@ -78,20 +81,23 @@ class ReplyTests(unittest.TestCase):
 
     def test_connection_error_is_503(self):
         import anthropic
-        request = anthropic._base_client.httpx.Request("POST", "https://api.invalid/v1/messages")
+        import httpx2  # anthropic SDK의 HTTP 라이브러리
+        request = httpx2.Request("POST", "https://api.invalid/v1/messages")
         out = claude_upstream.reply(SimpleNamespace(messages=FakeMessages(error=anthropic.APIConnectionError(request=request))),
                                     [{"role": "user", "content": "x"}])
         self.assertEqual(out[0], 503)
 
 
-# 가짜 Anthropic Messages API: POST /v1/messages 에 고정 답을 준다. 받은 키·모델을 기록한다.
-def fake_anthropic():
+# 가짜 Anthropic Messages API: POST /v1/messages 에 delay초 뒤 고정 답을 준다. 받은 키·모델을 기록한다.
+def fake_anthropic(delay=0.0):
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-            seen.append({"path": self.path, "key": self.headers.get("x-api-key"), "model": body.get("model"),
+            time.sleep(delay)
+            key = self.headers.get("x-api-key") or self.headers.get("authorization", "").removeprefix("Bearer ")
+            seen.append({"path": self.path, "key": key, "model": body.get("model"),
                          "prompt": body["messages"][-1]["content"]})
             out = json.dumps({"id": "msg_test", "type": "message", "role": "assistant", "model": body.get("model"),
                               "content": [{"type": "text", "text": ANSWER}], "stop_reason": "end_turn",
@@ -120,7 +126,9 @@ class LiveStackTests(unittest.TestCase):
         self.assertEqual(Stack().model, "fake")
 
     def test_claude_stack_answers_from_claude_and_key_stays_in_gateway(self):
-        server, seen = fake_anthropic()
+        # 가짜 모델용 상한(5초)보다 오래 걸리는 답: 실제 모델용 상한이 모델 경로까지 이어졌는지 본다
+        server, seen = fake_anthropic(delay=model_route.UPSTREAM_TIMEOUT_S + 1)
+        self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         env = {"ANTHROPIC_API_KEY": FAKE_KEY, "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_address[1]}"}
         with mock.patch.dict(os.environ, env), Stack(model="claude") as stack:
@@ -131,9 +139,10 @@ class LiveStackTests(unittest.TestCase):
             token = idp_client.user_token(stack.urls["idp"], "user-developer")
             self.assertEqual(push(stack, EXAMPLE, token)["status"], 201)
             body = {**load_ref().load("invocation"), "input": {"type": "message", "content": "AI코치가 뭐야?"}}
+            body["execution"] = {**body["execution"], "timeoutMs": 20000}
             status, _, out = call_json("POST", stack.urls["platform-api"] + "/v1/agents/ai-coach-guide/invocations", body,
                                        {"Authorization": "Bearer " + idp_client.user_token(stack.urls["idp"], "user-demo"),
-                                        "Idempotency-Key": uuid.uuid4().hex}, timeout=15)
+                                        "Idempotency-Key": uuid.uuid4().hex}, timeout=25)
             self.assertEqual(status, 200, out)
             self.assertEqual(out["output"]["content"], ANSWER)
             self.assertEqual(seen[-1]["path"], "/v1/messages")
