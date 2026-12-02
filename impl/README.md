@@ -288,4 +288,22 @@ make devtools                  # DevTools 화면: 10단계, Agent 버전·평가
 
 검사: zip인가, 경로가 zip 밖으로 나가지 않는가, 크기(올릴 때 5MB, 풀었을 때 20MB), 필수 파일(`agent-manifest.json`, `agent-card.json`, entrypoint 모듈), Manifest 스키마, A2A 1.0 Agent Card, 둘의 이름·버전 일치, 요청한 도구가 플랫폼에 있는가, 비밀값처럼 보이는 문자열(API 키, 개인 키). 같은 폴더는 언제 묶어도 같은 바이트라 digest가 그 버전 코드의 지문이다.
 
-`make push-demo`가 올리기 → 다시 올리기(409) → 비밀값이 든 패키지(422) → 호출까지 보여 준다. 올린 Agent를 Runtime이 띄우는 것은 U3다.
+`make push-demo`가 올리기 → 다시 올리기(409) → 비밀값이 든 패키지(422) → 호출 → 재시작 없음까지 보여 준다.
+
+## 실행 중 로드와 Agent 프로세스 (U3)
+
+올린 Agent는 플랫폼을 재시작하지 않고 바로 부를 수 있다. 처음 부르는 순간 Runtime이 패키지를 받아 띄운다.
+
+```
+앱 → Platform APIs (버전 고르기: Registry 최신 카드, Manifest는 Registry의 패키지 기록에서)
+       └→ Agent Runtime  처음 보는 (Agent, 버전)?
+            ├ Registry GET /v1/packages/<Agent>/<버전>, …/archive   digest가 등록 때와 다르면 502
+            ├ <work>/<Agent>/<버전>/ 에 풀기
+            └ 자식 프로세스 worker.py (python -I, 작업 폴더 = 풀어 둔 패키지, 환경 변수는 PATH 등만)
+                 ⇅ 표준 입출력 JSON 한 줄씩: handle → (generate / call_tool 부탁 → Runtime이 Gateway로) → result
+```
+
+- Agent 프로세스에는 내부 서명 키·DB 주소가 보이지 않는다. 모델·도구는 Runtime에 부탁하므로 Gateway를 우회할 수 없다.
+- Agent 코드가 예외를 내면 그 호출만 500 `Agent adapter failed`, 프로세스가 죽으면 다음 호출에서 새로 띄운다. 호출의 deadline이 지나면 프로세스를 끈다.
+- 프로세스 하나는 한 번에 호출 하나만 처리한다. 격리는 1단계다(파일 시스템·네트워크는 아직 막지 않음, 컨테이너/microVM으로 바꿀 자리).
+- 튜닝(`POST /v1/deployments`)은 이미 한 번 불려 Runtime에 올라온 버전에만 할 수 있다.

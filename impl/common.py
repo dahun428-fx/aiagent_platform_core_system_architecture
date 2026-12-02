@@ -137,6 +137,19 @@ def call_bytes(url, data, content_type, headers=None, timeout=5.0):
     return send(Request(url, data=data, method="POST", headers={"Content-Type": content_type, **(headers or {})}), timeout)
 
 
+# GET으로 바이트 본문(zip 같은)을 받는다. (상태 코드, 바이트). 예외는 call_json과 같다.
+def call_bytes_get(url, timeout=5.0):
+    try:
+        with urlopen(Request(url, method="GET"), timeout=timeout) as response:
+            return response.status, response.read()
+    except HTTPError as exc:
+        return exc.code, exc.read()
+    except URLError as exc:
+        if isinstance(exc.reason, TimeoutError):
+            raise TimeoutError(str(exc)) from exc
+        raise ConnectionError(str(exc)) from exc
+
+
 # OAuth 토큰 엔드포인트처럼 form(application/x-www-form-urlencoded)으로 POST한다(RFC 6749). 돌려주는 값과 예외는 call_json과 같다.
 def call_form(url, fields, timeout=5.0):
     data = urlencode(fields).encode()

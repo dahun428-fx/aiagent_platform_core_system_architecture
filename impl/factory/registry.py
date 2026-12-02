@@ -12,6 +12,8 @@ GET  /v1/agents/<name>/versions/<version>                그 버전의 Agent Car
 POST /v1/agents/<name>/versions/<version>/evaluations    그 버전의 평가 결과 저장(evaluation.schema.json) → 201
 GET  /v1/agents/<name>/versions/<version>/evaluations    그 버전의 평가 결과 목록(저장한 순서)
 POST /v1/packages                                        Agent 패키지(zip) 받기 → 검사(factory/package.py) → 패키지 저장소 + 카드 등록 → 201
+GET  /v1/packages/<name>/<version>                       올라온 패키지 기록 {agentId, version, digest, manifest}
+GET  /v1/packages/<name>/<version>/archive               패키지 zip 그대로(Runtime이 불러올 때)
 
 평가 결과는 Agent 버전에 붙는다(K8). 등록되지 않은 버전이면 404, 결과의 agentVersion이 주소의 버전과 다르면 422,
 같은 evaluationId를 다시 저장하면 409다. 평가 결과도 쌓이기만 하고 바뀌지 않는다.
@@ -39,9 +41,18 @@ NAME = re.compile(r"[a-z][a-z0-9.-]{1,63}")  # 조회 주소에 그대로 들어
 SEMVER = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")  # SemVer 2.0의 MAJOR.MINOR.PATCH(앞자리 0 금지)
 PATH = re.compile(r"/v1/agents/([^/]+)(?:/versions/([^/]+))?")
 VERSIONS = re.compile(r"/v1/agents/([^/]+)/versions")
+PACKAGE = re.compile(r"/v1/packages/([^/]+)/([^/]+)(/archive)?")
 EVALUATIONS = re.compile(r"/v1/agents/([^/]+)/versions/([^/]+)/evaluations")
 
 SCHEMA = """
+CREATE TABLE IF NOT EXISTS agent_packages (
+    name       text NOT NULL,
+    version    text NOT NULL,
+    digest     text NOT NULL,
+    manifest   jsonb NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (name, version)
+);
 CREATE TABLE IF NOT EXISTS agent_cards (
     name       text NOT NULL,
     version    text NOT NULL,
@@ -145,6 +156,18 @@ class Registry:
             rows = conn.execute("SELECT version, card FROM agent_cards WHERE name = %s", (name,)).fetchall()
         return [card for _, card in sorted(rows, key=lambda row: tuple(int(p) for p in row[0].split(".")))]
 
+    # 올라온 패키지의 digest와 Manifest를 기록한다(Runtime·정문 API가 읽는다).
+    def add_package(self, name, version, digest, manifest):
+        with self.connect() as conn:
+            conn.execute("INSERT INTO agent_packages (name, version, digest, manifest) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING",
+                         (name, version, digest, Jsonb(manifest)))
+
+    def package(self, name, version):
+        with self.connect() as conn:
+            row = conn.execute("SELECT digest, manifest FROM agent_packages WHERE name = %s AND version = %s",
+                               (name, version)).fetchone()
+        return {"agentId": name, "version": version, "digest": row[0], "manifest": row[1]} if row else None
+
     # 평가 결과 한 건을 그 버전에 붙여 넣는다. 같은 evaluationId가 이미 있으면 넣지 않고 False.
     def add_evaluation(self, name, version, record):
         with self.connect() as conn:
@@ -186,6 +209,9 @@ def make_server(database_url, port=0, packages_dir=None, known_tools=()):
                 else:
                     self.fail(ref.Fault(404, "NOT_FOUND", "Agent not found"))
                 return
+            if store and (match := PACKAGE.fullmatch(self.path)):
+                self.get_package(*match.groups())
+                return
             if match := EVALUATIONS.fullmatch(self.path):
                 if registry.get(*match.groups()) is None:
                     self.fail(ref.Fault(404, "NOT_FOUND", "Agent version not found"))
@@ -226,12 +252,29 @@ def make_server(database_url, port=0, packages_dir=None, known_tools=()):
         # shortcut: 저장소와 DB를 한 트랜잭션으로 묶지 않는다. 넣은 뒤 등록이 실패하면 zip만 남고, 그 버전은 다시 올릴 수 없다.
         def post_package(self):
             data = self.read_body(package.MAX_PACKED)
-            card = package.inspect(data, known_tools)["card"]
+            found = package.inspect(data, known_tools)
+            card = found["card"]
             if registry.get(card["name"], card["version"]) is not None or not store.put(card["name"], card["version"], data):
                 raise ref.Fault(409, "CONFLICT", "Agent version already registered")
+            registry.add_package(card["name"], card["version"], package.digest(data), found["manifest"])
             if not registry.register(card):
                 raise ref.Fault(409, "CONFLICT", "Agent version already registered")
             self.reply(201, {"agentId": card["name"], "version": card["version"], "digest": package.digest(data)})
+
+        # 올라온 패키지: 기록({agentId, version, digest, manifest}) 또는 /archive면 zip 그대로. 없으면 404.
+        def get_package(self, name, version, archive):
+            record = registry.package(name, version)
+            data = store.get(name, version) if record else None
+            if data is None:
+                self.fail(ref.Fault(404, "NOT_FOUND", "Agent package not found"))
+            elif not archive:
+                self.reply(200, record)
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
 
         # 평가 결과 저장: 버전이 등록돼 있어야 하고(404), 결과가 계약 모양이고 그 버전의 결과여야 한다(422).
         def post_evaluation(self, name, version):

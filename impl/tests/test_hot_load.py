@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 
 IMPL = Path(__file__).resolve().parents[1]
@@ -67,7 +68,7 @@ class HotLoadTests(unittest.TestCase):
 
     def invoke(self, name, content, version=None):
         body = {**load_ref().load("invocation"), "input": {"type": "message", "content": content}}
-        headers = {"Authorization": "Bearer " + self.user, **({"Agent-Version": version} if version else {})}
+        headers = {"Authorization": "Bearer " + self.user, "Idempotency-Key": uuid.uuid4().hex, **({"Agent-Version": version} if version else {})}
         return call_json("POST", self.stack.urls["platform-api"] + f"/v1/agents/{name}/invocations", body, headers, timeout=20)
 
     # 올린 Agent를 바로 부를 수 있다. 플랫폼 서비스는 하나도 재시작하지 않았다(프로세스 id가 그대로).
@@ -96,10 +97,20 @@ class HotLoadTests(unittest.TestCase):
             self.push(make_agent(tmp, "env-probe", "1.0.0", PROBE))
         status, _, body = self.invoke("env-probe", "look")
         self.assertEqual(status, 200, body)
-        seen = eval(body["output"]["content"].replace("mock:", ""), {})  # noqa: S307 - 테스트가 만든 repr
+        seen = eval(body["output"]["content"], {})  # noqa: S307 - 테스트가 만든 repr
         self.assertEqual((seen["key"], seen["db"], seen["cwd"]), (False, False, "1.0.0"))
         self.assertNotIn(seen["pid"], self.pids.values())
         self.assertTrue(seen["model"].startswith("mock:"))
+
+    # 패키지 저장소의 zip이 등록 뒤에 바뀌면(digest가 다르면) Runtime은 그 코드를 띄우지 않는다.
+    def test_tampered_package_is_not_loaded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.push(make_agent(tmp, "tamper-probe", "1.0.0"))
+            from factory import package
+            other = package.build(make_agent(Path(tmp) / "x", "tamper-probe", "1.0.0", PROBE))
+        (Path(self.stack.packages) / "tamper-probe" / "1.0.0.zip").write_bytes(other)
+        status, _, body = self.invoke("tamper-probe", "look")
+        self.assertEqual((status, body["detail"]), (502, "Agent package does not match its digest"))
 
     # Agent 코드가 죽으면 그 호출만 500이고, 다음 호출은 새 프로세스로 다시 돈다.
     def test_crash_is_contained(self):
