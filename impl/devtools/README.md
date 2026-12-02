@@ -4,7 +4,7 @@
 
 ## 파일
 
-- `server.py`, `index.html`: `make devtools` → http://127.0.0.1:8710.
+- `server.py`, `index.html`: `make devtools` → http://127.0.0.1:8710. `make onboard`는 예제 Agent(ai-coach-guide)를 `agentctl push`로 올린 뒤 채팅 화면(`#chat`)으로 연다. `MODEL=claude`면 실제 모델.
 
 ## 의존 허용
 
@@ -19,3 +19,5 @@
 ## 고칠 때 주의
 
 - 화면은 여러 층을 모으는 자리라 import가 많다. 새 기능은 가능하면 정문 API(`platform_api.py`)를 HTTP로 불러서 만든다.
+- push는 `factory`를 import 하지 않고 `agentctl.py`를 별도 프로세스로 부른다(개발자가 쓰는 길 그대로).
+- 응답 글자는 `textContent`로만 넣는다(`el()`). Agent 답이 HTML로 해석되면 안 된다.

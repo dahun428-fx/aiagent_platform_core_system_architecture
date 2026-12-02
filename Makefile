@@ -1,7 +1,9 @@
 # `make setup`으로 만든 .venv/bin/python 이 있으면 그것을, 없으면 python3 을 쓴다. PYTHON=... 으로 바꿀 수 있다.
 PYTHON ?= $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 
-.PHONY: setup scenarios skeleton eval tune devtools demo push-demo live stack test-impl db
+.PHONY: setup scenarios skeleton eval tune devtools onboard demo push-demo live stack test-impl db
+
+MODEL ?= fake
 
 # .venv 를 만들고 Python 의존성(jsonschema 등)을 설치한다.
 # uv 가 있으면 uv 를 쓴다. 없으면 venv 와 ensurepip 를 따로 실행해서, pip 설치가 실패할 때 실제 오류가 보이게 한다.
@@ -33,6 +35,11 @@ tune:
 # 스택을 띄우고 브라우저에서 DevTools 화면(http://127.0.0.1:8710)을 연다: 10단계, Agent 버전·평가, 호출 trace, 평가·튜닝.
 devtools:
 	$(PYTHON) impl/devtools/server.py
+
+# 처음 온 개발자용: 스택을 띄우고 예제 Agent(ai-coach-guide)를 agentctl push로 올린 뒤 DevTools 채팅 화면을 연다.
+# 질문마다 답(출처 포함), 호출 trace, 모델 token 수를 본다. 실제 모델: ANTHROPIC_API_KEY=... make onboard MODEL=claude (요금이 든다)
+onboard:
+	$(PYTHON) impl/devtools/server.py --onboard --model $(MODEL)
 
 # 스택을 띄우고 브라우저에서 시나리오 화면(http://127.0.0.1:8700)을 연다.
 demo:

@@ -348,3 +348,19 @@ ANTHROPIC_API_KEY=... make live Q="AI코치는 누가 써?"
 - 상태 코드는 모델 경로의 재시도 규칙에 맞춘다: 연결 실패·429·5xx는 503(다시 시도), 키·요청 오류는 400(바로 끝). 오류 본문에 SDK 원문을 넣지 않는다. 거절(`refusal`)은 정해진 문구의 답이다.
 - 테스트는 네트워크를 쓰지 않는다: 가짜 SDK client와, `ANTHROPIC_BASE_URL`로 가리킨 가짜 Messages API 서버.
 - shortcut: 한 번에 한 답(스트리밍·대화 이력·도구 사용 없음), effort `low`와 답 길이 상한 고정. 모델 선택은 스택 단위다(정책의 provider별 모델 고르기는 아직 없다).
+
+## 처음 온 개발자 화면 make onboard (U6)
+
+```sh
+make onboard                                   # 가짜 모델
+ANTHROPIC_API_KEY=... make onboard MODEL=claude # 실제 모델(요금이 든다)
+```
+
+스택을 띄우고, 예제 Agent(`examples/agents/ai-coach-guide`)를 `agentctl push`로 올린 뒤, DevTools 화면의 **올린 Agent와 채팅**(`/#chat`)을 연다. 질문 한 턴마다 다음을 본다.
+
+- 답과 출처(kb-search가 찾은 `kb://ai-coach-guide/…`), 실행된 Agent 버전
+- 호출 trace: 정문 → invoke_agent → execute_tool kb-search → chat {모델} (Guardrails 판정 속성 포함)
+- 모델 사용량: 모델 경로 span(`chat {모델}`)의 GenAI token 수(`gen_ai.usage.input_tokens`·`output_tokens`) 합계. 비용 = token 수 × 모델 단가
+
+DevTools API: `POST /api/push`(예제 Agent push), `POST /api/invoke`에 `agent`(비우면 invoice-summary)와 응답의 `usage`.
+shortcut: Agent는 대화 이력 없이 한 턴씩 답한다(세션·메모리는 다음 단계). 예제 Agent의 golden dataset이 없어 화면의 평가·튜닝은 아직 invoice-summary만 한다. 비용은 token 수까지만 보여 주고 단가표는 두지 않았다.
