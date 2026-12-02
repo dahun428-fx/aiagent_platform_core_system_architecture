@@ -38,6 +38,7 @@ USERS = {"user-demo": {"tenant_id": "tenant-demo", "scope": "agents.invoke model
          "user-other": {"tenant_id": "tenant-other", "scope": "agents.invoke models.invoke tools.read"},
          "user-viewer": {"tenant_id": "tenant-demo", "scope": "models.invoke"},  # Agent 호출 권한이 없는 사용자
          # 평가 하네스 계정: 등록 전 후보 버전을 Agent-Version 헤더로 부를 수 있다(agents.evaluate)
+         "user-developer": {"tenant_id": "tenant-demo", "scope": "agents.publish agents.invoke models.invoke tools.read"},  # Agent를 올리는 개발자
          "user-evaluator": {"tenant_id": "tenant-demo", "scope": "agents.invoke agents.evaluate models.invoke tools.read"}}
 
 

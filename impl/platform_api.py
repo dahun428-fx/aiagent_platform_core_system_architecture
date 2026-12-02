@@ -34,7 +34,8 @@ from telemetry import SpanKind  # noqa: E402
 from psycopg.types.json import Jsonb  # noqa: E402
 
 from common import (ANSWER_MARGIN_S, DATABASE_ENV, KEY_ENV, SEMVER, TIMEOUT_HEADER, VERSION_HEADER, JsonHandler, agent_dirs,  # noqa: E402
-                    call_json, current, keep_retry_after, load_ref, post_signed, serve)
+                    TooLarge, call_bytes, call_json, current, keep_retry_after, load_ref, post_signed, serve)
+from factory.package import MAX_PACKED  # noqa: E402
 
 ref = load_ref()
 ID = r"[a-z][a-z0-9.-]{1,63}"  # Agent 이름(Registry와 같은 규칙)
@@ -45,6 +46,9 @@ RESULT_PATH = re.compile(f"/v1/agents/({ID})/invocations/(inv-[0-9a-f]{{32}})")
 PLATFORM_AUDIENCE = "agent-platform"  # 정문 API가 받는 토큰의 대상(aud)
 REF_TOKEN = "Bearer mock-user"  # 참조 구현 Platform.invoke가 받는 고정 토큰(정문 밖으로 나가지 않음)
 REGISTRY_WAIT_S = 2.0  # Registry 확인을 기다리는 상한(초). 로컬 스켈레톤용 값이다.
+PUBLISH_ROUTE = "/v1/agent-packages"  # Agent 패키지 올리기(U2)
+PUBLISH_SCOPE = "agents.publish"  # Agent를 올릴 수 있는 scope(개발자)
+PUBLISH_WAIT_S = 10.0  # Registry가 패키지를 검사·저장하는 동안 기다리는 상한
 EVALUATE_SCOPE = "agents.evaluate"  # 등록 전 후보 버전을 Agent-Version 헤더로 부를 수 있는 scope(평가 하네스)
 
 
@@ -248,10 +252,38 @@ def make_server(runtime_url, registry_url, idp_url, key, database_url, port=0):
 
         # 호출 요청 하나를 OTel SERVER span으로 감싼다. 부모는 앱이 보낸 traceparent(없으면 새 trace). Runtime이 이 span의 자식이 된다.
         def do_POST(self):
-            with telemetry.span("POST " + INVOKE_ROUTE, self.headers.get("traceparent"), SpanKind.SERVER,
-                                {"http.request.method": "POST", "http.route": INVOKE_ROUTE}) as span:
-                self.post()
+            route = PUBLISH_ROUTE if self.path == PUBLISH_ROUTE else INVOKE_ROUTE
+            with telemetry.span("POST " + route, self.headers.get("traceparent"), SpanKind.SERVER,
+                                {"http.request.method": "POST", "http.route": route}) as span:
+                (self.publish if route == PUBLISH_ROUTE else self.post)()
                 span.set_attribute("http.response.status_code", self.status_sent)
+
+        # POST /v1/agent-packages: agents.publish scope를 확인하고, 패키지(zip)를 Agent Factory Registry에 넘긴다.
+        # 검사·저장·등록은 Registry가 한다. Registry의 201·4xx는 그대로 전하고, 닿지 않으면 503.
+        def publish(self):
+            try:
+                claims = self.authenticate()
+                if PUBLISH_SCOPE not in claims.get("scope", "").split():
+                    raise ref.Fault(403, "FORBIDDEN", "Token lacks agents.publish scope")
+                data = self.read_body(MAX_PACKED)
+                trace = self.headers.get("traceparent") or telemetry.outgoing_traceparent()
+                try:
+                    status, _, out = call_bytes(registry_url + "/v1/packages", data, "application/zip",
+                                                {"traceparent": trace} if trace else None, timeout=PUBLISH_WAIT_S)
+                except (TimeoutError, ConnectionError):
+                    raise ref.Fault(503, "UPSTREAM_UNAVAILABLE", "Agent Registry unreachable") from None
+                if status == 201:
+                    self.send_json(201, out)
+                elif 400 <= status < 500 and isinstance(out, dict) and isinstance(out.get("detail"), str):
+                    raise ref.Fault(status, out.get("code", "VALIDATION_ERROR"), out["detail"])
+                else:
+                    raise ref.Fault(502, "UPSTREAM_ERROR", "Agent Registry failed")
+            except ref.Fault as exc:
+                self.fail(exc)
+            except TooLarge:
+                self.fail(ref.Fault(422, "VALIDATION_ERROR", "Package is too large"))
+            except (ValueError, TypeError):
+                self.fail(ref.Fault(400, "VALIDATION_ERROR", "Malformed request"))
 
         # 이번 호출에서 실행할 Agent 버전을 고른다. Agent-Version 헤더가 없으면 Registry의 최신 버전이다(튜닝으로 등록된 새 버전이
         # 바로 기본이 된다). 헤더가 있으면 그 버전이 등록돼 있어야 하고, 등록되지 않은 후보는 agents.evaluate scope가 있을 때만 부른다.

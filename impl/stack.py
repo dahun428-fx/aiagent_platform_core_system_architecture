@@ -25,6 +25,9 @@ sys.path.insert(0, str(HERE))
 from common import DATABASE_ENV, KEY_ENV, call_json  # noqa: E402
 from telemetry import OTLP_ENV  # noqa: E402
 
+# Agent 패키지가 요청해도 되는 도구(Agent Gateway 도구 경로가 아는 도구). shortcut: 도구 경로의 목록을 여기 한 번 더 적는다.
+KNOWN_TOOLS = ("tool-search", "tool-ticket", "invoice-lookup")
+
 
 # PostgreSQL 실행 파일(initdb, pg_ctl)이 있는 폴더를 찾는다. PATH → PGBIN(GitHub Windows 러너) → 흔한 설치 위치 순서.
 def postgres_bin():
@@ -137,7 +140,8 @@ class Stack:
                 self.database = TempPostgres()
                 self.database_url = self.database.url
             self._start("otel-collector", "observability/collector.py")
-            registry = self._start("agent-registry", "factory/registry.py")
+            self.packages = tempfile.mkdtemp(prefix="impl-packages-")  # Agent 패키지 저장소(실행마다 새로, close에서 지움)
+            registry = self._start("agent-registry", "factory/registry.py", "--packages", self.packages, "--tools", ",".join(KNOWN_TOOLS))
             idp = self._start("idp", "identity/idp.py")
             mcp = self._start("invoice-mcp", "tools/invoice_mcp.py", "--idp", idp) + "/mcp"
             guard = self._start("guardrails", "guardrails/guard.py")
@@ -188,6 +192,9 @@ class Stack:
         if self.database:
             self.database.close()
             self.database = None
+        if getattr(self, "packages", None):
+            shutil.rmtree(self.packages, ignore_errors=True)
+            self.packages = None
 
     def __exit__(self, *_):
         self.close()
