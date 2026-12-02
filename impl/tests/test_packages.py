@@ -19,7 +19,7 @@ sys.path.insert(0, str(IMPL))
 from common import call_json, load_ref  # noqa: E402
 
 EXAMPLE = IMPL.parent / "examples" / "agents" / "ai-coach-guide"
-KNOWN_TOOLS = {"tool-search", "invoice-lookup"}
+KNOWN_TOOLS = {"tool-search", "invoice-lookup", "kb-search"}
 
 
 def copy_example(tmp):

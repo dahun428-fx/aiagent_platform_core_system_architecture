@@ -34,8 +34,9 @@ from telemetry import SpanKind  # noqa: E402
 from psycopg.types.json import Jsonb  # noqa: E402
 
 from common import (ANSWER_MARGIN_S, DATABASE_ENV, KEY_ENV, SEMVER, TIMEOUT_HEADER, VERSION_HEADER, JsonHandler, agent_dirs,  # noqa: E402
-                    TooLarge, call_bytes, call_json, current, keep_retry_after, load_ref, post_signed, serve)
-from factory.package import MAX_PACKED  # noqa: E402
+                    SIGNATURE_HEADER, TooLarge, call_bytes, call_json, sign, current, keep_retry_after, load_ref, post_signed, serve)
+from factory.package import MAX_PACKED, unpack  # noqa: E402
+from tools.kb_search import chunk  # noqa: E402
 
 ref = load_ref()
 ID = r"[a-z][a-z0-9.-]{1,63}"  # Agent 이름(Registry와 같은 규칙)
@@ -77,6 +78,11 @@ class HttpRuntime:
     # 교환할 때 subject로만 쓴다(RFC 8693). 서명한 내부 구간이고, 도구 쪽으로는 이 토큰이 가지 않는다. Runtime은 남은 시간에 맞춰 모델 경로를 기다리므로, 여기서는 그보다 한 번 더 margin을 둔다.
     # Runtime이 돌려준 Problem(정책 거부, upstream 실패, Agent 실패)은 같은 상태·코드·설명으로 앱에 전하고 Retry-After도 전한다.
     def execute(self, envelope, agent, request_key):
+        # shortcut: 정책 서비스가 없어 정책은 예제 fixture다. push로 올라온 버전이면 패키지 검사(등록된 도구만)를 통과한
+        # Manifest의 도구를 이 호출 정책의 allowedResources에 더한다(등록 도구는 resource = 도구 이름).
+        if agent.get("pushed"):
+            policy = envelope["policy"]
+            policy["allowedResources"] = sorted(set(policy["allowedResources"]) | agent["tools"])
         body = {"envelope": envelope, "requestKey": request_key, "subjectToken": getattr(current, "subject_token", None)}
         status, headers, out = post_signed(self.base_url + "/v1/executions", body,
                                            self.key, envelope["traceparent"], request_key, "Agent Runtime", 2 * ANSWER_MARGIN_S)
@@ -115,7 +121,7 @@ class VersionedAgents(dict):
                     self.pushed[(agent_id, version)] = None
                 return None
             manifest = record["manifest"]
-            self.pushed[(agent_id, version)] = {"id": agent_id, "version": version, "manifest": manifest,
+            self.pushed[(agent_id, version)] = {"id": agent_id, "version": version, "manifest": manifest, "pushed": True,
                                                 "classification": manifest["governance"]["classification"],
                                                 "tools": set(manifest["capabilities"]["tools"])}
         return self.pushed.get((agent_id, version))
@@ -225,10 +231,27 @@ def verify_token(jwks, issuer, header):
 # 사용자 인증은 IdP 토큰 검증으로 한다. shortcut: 정책은 아직 참조 구현이라, 검증을 통과한 호출을 참조 구현이 받는
 # 고정 토큰(REF_TOKEN)으로 넘기고, 참조 구현은 토큰의 사용자 대신 예제 identity로 실행한다. 정책 층(K6)에서 토큰의 신원을 넘긴다.
 # Registry에 등록된 Agent만 호출된다.
-def make_server(runtime_url, registry_url, idp_url, key, database_url, port=0):
+def make_server(runtime_url, registry_url, idp_url, key, database_url, port=0, kb_url=None):
     jwks = jwt.PyJWKClient(idp_url + "/.well-known/jwks.json", timeout=2)
     platform = front_door_platform(runtime_url, key, registry_url)
     store = InvocationStore(database_url)
+
+    # 패키지의 knowledge/ 자료(Markdown)를 제목마다 조각내 검색 서비스의 그 Agent 컬렉션에 넣고(통째로 바꿈) 조각 수를 돌려준다.
+    # 문서의 tenant는 올린 개발자의 tenant. shortcut: 컬렉션은 Agent마다 하나라, 새 버전을 올리면 예전 버전도 새 자료를 본다.
+    # shortcut: Registry 등록 뒤에 넣으므로, 여기서 실패하면 버전은 등록됐는데 자료가 없다(502로 알린다).
+    def ingest(agent_id, data, tenant_id):
+        if not kb_url:
+            return 0
+        docs = [d for name, raw in sorted(unpack(data).items()) if name.startswith("knowledge/") and name.endswith(".md")
+                for d in chunk(agent_id, name, raw.decode("utf-8", errors="replace"), tenant_id)]
+        body = {"documents": docs}
+        try:
+            status = call_json("PUT", f"{kb_url}/v1/collections/{agent_id}", body, {SIGNATURE_HEADER: sign(key, body)})[0]
+        except (TimeoutError, ConnectionError):
+            status = None
+        if status != 200:
+            raise ref.Fault(502, "UPSTREAM_ERROR", "Agent registered but knowledge ingestion failed")
+        return len(docs)
 
     class Handler(JsonHandler):
         # Gateway가 준 Retry-After(Runtime을 거쳐 온 것)를 앱 응답 헤더에 끼워 넣는다(HttpRuntime이 current.retry_after에 담아 둔다).
@@ -296,6 +319,7 @@ def make_server(runtime_url, registry_url, idp_url, key, database_url, port=0):
                 except (TimeoutError, ConnectionError):
                     raise ref.Fault(503, "UPSTREAM_UNAVAILABLE", "Agent Registry unreachable") from None
                 if status == 201:
+                    out["knowledge"] = ingest(out["agentId"], data, claims["tenant_id"])
                     self.send_json(201, out)
                 elif 400 <= status < 500 and isinstance(out, dict) and isinstance(out.get("detail"), str):
                     raise ref.Fault(status, out.get("code", "VALIDATION_ERROR"), out["detail"])
@@ -376,12 +400,13 @@ if __name__ == "__main__":
     parser.add_argument("--runtime", required=True)
     parser.add_argument("--registry", required=True)
     parser.add_argument("--idp", required=True)
+    parser.add_argument("--kb", help="push한 Agent의 knowledge/ 자료를 넣을 검색 서비스")
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
     # 서명 키가 없으면 Runtime이 모든 요청을 거부하고, DB가 없으면 결과를 저장할 수 없으므로 아예 뜨지 않는다.
     for name in (KEY_ENV, DATABASE_ENV):
         if not os.environ.get(name):
             sys.exit(f"{name} is required")
-    server = make_server(args.runtime, args.registry, args.idp, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port)
+    server = make_server(args.runtime, args.registry, args.idp, os.environ[KEY_ENV], os.environ[DATABASE_ENV], args.port, args.kb)
     print(server.server_address[1], flush=True)
     server.serve_forever()

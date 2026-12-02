@@ -8,7 +8,7 @@
 | `instructions.md` | 지시문 |
 | `agent-manifest.json` | 이름, 버전, 필요한 도구, scope (Agent Manifest) |
 | `agent-card.json` | A2A 1.0 Agent Card (다른 Agent·앱이 보는 명함) |
-| `knowledge/` | AI코치 자료 |
+| `knowledge/` | AI코치 자료(Markdown). push 때 제목마다 조각내 검색 서비스에 들어가고, `kb-search` 도구로 이 Agent만 찾는다 |
 
 ## 올리기
 

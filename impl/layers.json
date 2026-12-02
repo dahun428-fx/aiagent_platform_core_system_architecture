@@ -15,6 +15,7 @@
     "telemetry"
   ],
   "tools": [
+    "common",
     "telemetry"
   ],
   "identity": [

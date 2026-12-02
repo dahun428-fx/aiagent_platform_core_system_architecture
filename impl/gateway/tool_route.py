@@ -42,16 +42,64 @@ from common import (DATABASE_ENV, KEY_ENV, SIGNATURE_HEADER, TIMEOUT_HEADER, Jso
 import telemetry  # noqa: E402
 from telemetry import GEN_AI, SpanKind  # noqa: E402
 from ledger import EffectLedger  # noqa: E402
+import psycopg  # noqa: E402
+from psycopg.types.json import Jsonb  # noqa: E402
 from model_route import UPSTREAM_TIMEOUT_S, upstream_budget  # noqa: E402
 
 ref = load_ref()
-# 이 도구 경로에 등록된 도구: 예제 fixture의 tool-search 0.1.0(읽기)과, 같은 모양의 쓰기 도구 tool-ticket 0.1.0.
-# shortcut: 도구 목록이 코드에 고정돼 있다. Agent Factory의 도구 Registry가 생기면 거기서 읽는다.
+# 처음부터 있는 도구(builtin): 예제 fixture의 tool-search 0.1.0(읽기)과, 같은 모양의 쓰기 도구 tool-ticket 0.1.0.
+# 그 밖의 도구는 도구 등록 API(POST /v1/tools)로 등록하고 PostgreSQL 표 tool_registry에 둔다(worker끼리 같은 목록).
 SEARCH = ref.load("tool-descriptor")
 TICKET = {**SEARCH, "toolId": "tool-ticket", "resource": "tool-ticket", "effect": "write", "allowedScopes": ["tools.write"]}
 # 청구서 조회: MCP 서버(impl/tools/invoice_mcp.py)의 도구. 위임 토큰으로만 부른다.
 INVOICE = {**SEARCH, "toolId": "invoice-lookup", "version": "1.0.0", "protocol": "mcp", "resource": "invoice-lookup"}
 TOOLS = {(d["toolId"], d["version"]): d for d in [SEARCH, TICKET, INVOICE]}
+REGISTRATION_FIELDS = {"endpoint", "kind"}  # 등록 기록에서 tool-descriptor 계약 밖의 필드: upstream 주소, 처리 방식
+KINDS = {"retrieval"}  # retrieval: 계약 retrieval-request로 부르는 검색 서비스(knowledgeId는 호출한 Agent)
+NO_RESULTS = "검색 결과 없음"
+REGISTRY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS tool_registry (
+    tool_id text NOT NULL,
+    version text NOT NULL,
+    record  jsonb NOT NULL,
+    PRIMARY KEY (tool_id, version)
+)"""
+
+
+class ToolRegistry:
+    """등록된 도구: builtin(TOOLS) + tool_registry 표. 기록 = tool-descriptor + endpoint + kind."""
+
+    def __init__(self, url):
+        self.url = url
+        with self.connect() as conn:
+            conn.execute(REGISTRY_SCHEMA)
+
+    def connect(self):
+        return psycopg.connect(self.url, autocommit=True, connect_timeout=5)
+
+    # 등록 기록을 검사하고 넣는다. 같은 (도구, 버전)이 있으면(builtin 포함) False.
+    def add(self, record):
+        if not isinstance(record, dict) or not isinstance(record.get("endpoint"), str) or record.get("kind") not in KINDS:
+            raise ref.Fault(422, "VALIDATION_ERROR", "endpoint and kind (retrieval) are required")
+        ref.validate("tool-descriptor", {k: v for k, v in record.items() if k not in REGISTRATION_FIELDS})
+        if (record["toolId"], record["version"]) in TOOLS:
+            return False
+        with self.connect() as conn:
+            return conn.execute("INSERT INTO tool_registry (tool_id, version, record) VALUES (%s, %s, %s) ON CONFLICT DO NOTHING",
+                                (record["toolId"], record["version"], Jsonb(record))).rowcount == 1
+
+    def get(self, tool_id, version):
+        if (tool_id, version) in TOOLS:
+            return TOOLS[(tool_id, version)]
+        with self.connect() as conn:
+            row = conn.execute("SELECT record FROM tool_registry WHERE tool_id = %s AND version = %s", (tool_id, version)).fetchone()
+        return row[0] if row else None
+
+    # 목록에는 upstream 주소를 넣지 않는다.
+    def all(self):
+        with self.connect() as conn:
+            rows = [r for (r,) in conn.execute("SELECT record FROM tool_registry ORDER BY tool_id, version").fetchall()]
+        return [dict(d) for d in TOOLS.values()] + [{k: v for k, v in r.items() if k != "endpoint"} for r in rows]
 # 도구 → 가짜 도구 서버의 경로
 UPSTREAM_PATHS = {"tool-search": "/v1/search", "tool-ticket": "/v1/tickets"}
 # unknown_outcome 결과에 넣는 설명(tool-result 계약상 output.content가 비어 있으면 안 된다)
@@ -115,12 +163,14 @@ def call_mcp(url, token, traceparent, name, arguments, budget):
 
 class CredentialBroker(ref.CredentialBroker):
     """참조 구현의 Credential Broker에서 발급(issue)만 바꾼 것. 참조 구현은 tool-search·tools.read만 발급하므로,
-    이 경로에 등록된 도구(TOOLS)와 그 도구의 scope로 넓힌다. 소비(consume)와 lease 모양은 그대로다."""
+    이 경로에 등록된 도구(ToolRegistry)와 그 도구의 scope로 넓힌다. 소비(consume)와 lease 모양은 그대로다."""
+
+    tools = None  # ToolRegistry. ToolRoute가 넣는다
 
     def issue(self, request, policy, traceparent=None):
         ref.validate("credential-request", request)
         identity = request["identity"]
-        tool = TOOLS.get((request["toolId"], request["toolVersion"]))
+        tool = self.tools.get(request["toolId"], request["toolVersion"])
         for scope in request["scopes"]:
             ref.authorize(identity, policy, scope, self.now())
         # 정책 결정이 같고, 정책이 허용한 자원이고, 등록된 도구의 자원·scope와 정확히 맞아야 발급한다.
@@ -153,6 +203,7 @@ class ToolRoute:
         self.lock = threading.Lock()
         # 자격증명 발급·소비는 참조 구현의 Credential Broker를 이 프로세스 안에서 그대로 쓴다(네트워크 분리는 후속 조각).
         self.broker = CredentialBroker(self.record)
+        self.tools = self.broker.tools = ToolRegistry(database_url)
 
     # 감사 기록 한 줄. 허용한 필드만 남겨서 도구 인자 같은 내용이 기록에 섞이지 않게 한다.
     def record(self, component, traceparent, fields):
@@ -184,7 +235,7 @@ class ToolRoute:
         budget = upstream_budget(timeout_header)
         identity, policy, trace = body["identity"], body["policy"], body["traceparent"]
         # 2) 호출마다 권한을 다시 검사한다(tenant, 정책 만료). 도구가 요구하는 scope(읽기 tools.read, 쓰기 tools.write)를 본다.
-        tool = TOOLS.get((body["toolId"], body["version"]))
+        tool = self.tools.get(body["toolId"], body["version"])
         for scope in tool["allowedScopes"] if tool else ["tools.read"]:
             ref.authorize(identity, policy, scope)
         # 3) 승인된 도구인가: 등록돼 있고, 정책이 그 자원을 허용해야 한다.
@@ -255,6 +306,8 @@ class ToolRoute:
                                   policy, trace)
         self.broker.consume(lease["credentialRef"], identity["workloadId"], body["invocationId"], tool["resource"])
         write = tool["effect"] == "write"
+        if tool.get("kind") == "retrieval":
+            return tool_result(body, trace, "succeeded", self.retrieve(body, tool, policy, trace, budget))
         if tool["protocol"] == "mcp":  # 읽기 도구라 실패하면 오류로 돌려준다(unknown_outcome은 쓰기 도구에만)
             return tool_result(body, trace, "succeeded", call_mcp(self.mcp_url, token, trace, body["toolId"], body["arguments"], budget))
 
@@ -283,6 +336,40 @@ class ToolRoute:
         return tool_result(body, trace, "succeeded", output["content"])
 
 
+    # 검색 도구: 계약 retrieval-request를 서명해 검색 서비스에 보낸다. knowledgeId는 인자가 아니라 호출한 Agent다
+    # (Agent가 다른 Agent의 자료를 고를 수 없다). 받은 문서는 하나씩 Guardrails rag 지점에 묻고, 거부된 문서는 뺀다.
+    def retrieve(self, body, tool, policy, trace, budget):
+        query = body["arguments"].get("query")
+        if not isinstance(query, str) or not query.strip():
+            raise ref.Fault(422, "VALIDATION_ERROR", "kb-search needs a query")
+        request = {"query": query, "knowledgeId": body["identity"]["agentId"], "identity": body["identity"], "policy": policy,
+                   "traceparent": trace, "limit": 3}
+        try:
+            status, _, out = call_json("POST", tool["endpoint"].rstrip("/") + "/v1/retrievals", request,
+                                       {SIGNATURE_HEADER: sign(self.key, request)}, timeout=budget)
+        except TimeoutError:
+            raise ref.Fault(504, "UPSTREAM_TIMEOUT", "Tool upstream timed out") from None
+        except ConnectionError:
+            raise ref.Fault(503, "UPSTREAM_UNAVAILABLE", "Tool upstream unreachable") from None
+        try:
+            if status != 200:
+                raise ref.Fault(502, "UPSTREAM_ERROR", "Tool upstream returned an error")
+            ref.validate("retrieval", out)
+        except ref.Fault:
+            raise ref.Fault(502, "UPSTREAM_ERROR", "Tool upstream returned an invalid response") from None
+        kept = []
+        for doc in out["documents"]:
+            try:
+                guard_check(self.guard_url, "rag", doc["content"], body["identity"], trace,
+                            classification=policy["classification"], documentClassification=doc["classification"])
+            except ref.Fault as exc:
+                if exc.status != 403:
+                    raise  # 검사 서비스 장애는 통과시키지 않는다(fail closed)
+                continue
+            kept.append(doc)
+        return "\n\n".join(f"[{i}] {d['content']}\n(출처: {d['citation']})" for i, d in enumerate(kept, 1)) or NO_RESULTS
+
+
 # HTTP 서버를 만든다. port 0이면 OS가 빈 포트를 골라 준다.
 def make_server(upstream, key, database_url, port=0, mcp_url=None, guard_url=None):
     route = ToolRoute(upstream, key, database_url, mcp_url, guard_url)
@@ -295,6 +382,8 @@ def make_server(upstream, key, database_url, port=0, mcp_url=None, guard_url=Non
             elif self.path == "/_audit":
                 with route.lock:
                     self.send_json(200, list(route.audit))
+            elif self.path == "/v1/tools":
+                self.send_json(200, route.tools.all())
             else:
                 self.send_json(404, ref.Fault(404, "NOT_FOUND", "Unknown path").problem(), "application/problem+json")
 
@@ -303,6 +392,15 @@ def make_server(upstream, key, database_url, port=0, mcp_url=None, guard_url=Non
         def do_POST(self):
             trace = self.headers.get("traceparent")
             try:
+                if self.path == "/v1/tools":  # 도구 등록(서명 필요: 플랫폼 운영자만)
+                    record = self.read_json()
+                    signature = self.headers.get(SIGNATURE_HEADER)
+                    if not signature or not hmac.compare_digest(signature, sign(route.key, record)):
+                        raise ref.Fault(403, "FORBIDDEN", "Internal signature missing or invalid")
+                    if not route.tools.add(record):
+                        raise ref.Fault(409, "CONFLICT", "Tool version already registered")
+                    self.send_json(201, {k: v for k, v in record.items() if k != "endpoint"})
+                    return
                 if self.path == "/_approvals":
                     approval = self.read_json()
                     ref.validate("approval", approval)

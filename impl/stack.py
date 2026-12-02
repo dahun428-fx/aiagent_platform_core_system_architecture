@@ -22,11 +22,14 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from common import DATABASE_ENV, KEY_ENV, call_json  # noqa: E402
+from common import DATABASE_ENV, KEY_ENV, SIGNATURE_HEADER, call_json, sign  # noqa: E402
 from telemetry import OTLP_ENV  # noqa: E402
 
-# Agent 패키지가 요청해도 되는 도구(Agent Gateway 도구 경로가 아는 도구). shortcut: 도구 경로의 목록을 여기 한 번 더 적는다.
-KNOWN_TOOLS = ("tool-search", "tool-ticket", "invoice-lookup")
+# kb-search: Agent 자료 검색 도구. 스택이 뜰 때 도구 등록 API로 도구 경로에 등록한다(upstream = 검색 서비스).
+KB_TOOL = {"toolId": "kb-search", "version": "1.0.0", "protocol": "rest-openapi", "resource": "kb-search", "effect": "read",
+           "inputSchema": "https://agent.example.invalid/contracts/tool-input.schema.json",
+           "outputSchema": "https://agent.example.invalid/contracts/tool-output.schema.json",
+           "allowedScopes": ["tools.read"], "kind": "retrieval"}
 
 
 # PostgreSQL 실행 파일(initdb, pg_ctl)이 있는 폴더를 찾는다. PATH → PGBIN(GitHub Windows 러너) → 흔한 설치 위치 순서.
@@ -140,17 +143,9 @@ class Stack:
                 self.database = TempPostgres()
                 self.database_url = self.database.url
             self._start("otel-collector", "observability/collector.py")
-            self.packages = tempfile.mkdtemp(prefix="impl-packages-")  # Agent 패키지 저장소(실행마다 새로, close에서 지움)
-            registry = self._start("agent-registry", "factory/registry.py", "--packages", self.packages, "--tools", ",".join(KNOWN_TOOLS))
             idp = self._start("idp", "identity/idp.py")
             mcp = self._start("invoice-mcp", "tools/invoice_mcp.py", "--idp", idp) + "/mcp"
             guard = self._start("guardrails", "guardrails/guard.py")
-            # Gateway 시나리오가 부르는 Agent(agent-demo, my-tool-agent)는 미리 등록한다. 관통 시나리오의
-            # invoice-summary는 등록하지 않는다(make skeleton의 등록 단계가 등록한다). 이미 있으면(외부 DB) 409라 괜찮다.
-            for card in sorted((HERE / "factory" / "seed").glob("*.card.json")):
-                status = call_json("POST", registry + "/v1/agents", json.loads(card.read_text(encoding="utf-8")))[0]
-                if status not in (201, 409):
-                    raise RuntimeError(f"seeding {card.name} failed: {status}")
             model = self._start("fake-model", "fakes/fake_model.py")
             tool = self._start("fake-tool", "fakes/fake_tool.py")
             model_route = self._start("model-route", "gateway/model_route.py", "--upstream", model, "--guard", guard)
@@ -158,10 +153,23 @@ class Stack:
             # 같은 DB를 쓰는 두 번째 도구 경로 worker. 동시 실행 시나리오가 두 worker에 요청을 나눠 보낸다.
             self._start("tool-route-2", "gateway/tool_route.py", "--upstream", tool, "--mcp", mcp, "--guard", guard,
                         "--name", "tool-route-2")
+            kb = self._start("kb-search", "tools/kb_search.py")
+            record = {**KB_TOOL, "endpoint": kb}
+            status = call_json("POST", tool_route + "/v1/tools", record, {SIGNATURE_HEADER: sign(self.internal_key, record)})[0]
+            if status not in (201, 409):  # 외부 DB면 이미 있을 수 있다
+                raise RuntimeError(f"registering kb-search failed: {status}")
+            self.packages = tempfile.mkdtemp(prefix="impl-packages-")  # Agent 패키지 저장소(실행마다 새로, close에서 지움)
+            registry = self._start("agent-registry", "factory/registry.py", "--packages", self.packages, "--tool-route", tool_route)
+            # Gateway 시나리오가 부르는 Agent(agent-demo, my-tool-agent)는 미리 등록한다. 관통 시나리오의
+            # invoice-summary는 등록하지 않는다(make skeleton의 등록 단계가 등록한다). 이미 있으면(외부 DB) 409라 괜찮다.
+            for card in sorted((HERE / "factory" / "seed").glob("*.card.json")):
+                status = call_json("POST", registry + "/v1/agents", json.loads(card.read_text(encoding="utf-8")))[0]
+                if status not in (201, 409):
+                    raise RuntimeError(f"seeding {card.name} failed: {status}")
             self.work = tempfile.mkdtemp(prefix="impl-agents-")  # Runtime이 올라온 패키지를 풀어 두는 폴더
             runtime = self._start("agent-runtime", "runtime/runtime.py", "--gateway", model_route, "--tools", tool_route,
                                   "--idp", idp, "--mcp", mcp, "--guard", guard, "--registry", registry, "--work", self.work)
-            self._start("platform-api", "platform_api.py", "--runtime", runtime, "--registry", registry, "--idp", idp)
+            self._start("platform-api", "platform_api.py", "--runtime", runtime, "--registry", registry, "--idp", idp, "--kb", kb)
         except Exception:
             self.close()
             raise

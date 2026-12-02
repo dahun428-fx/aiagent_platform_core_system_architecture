@@ -131,7 +131,8 @@ class KbSearchStackTests(unittest.TestCase):
         status, _, tools = call_json("GET", self.stack.urls["tool-route"] + "/v1/tools")
         self.assertEqual(status, 200)
         self.assertTrue({"kb-search", "tool-search", "invoice-lookup"} <= {t["toolId"] for t in tools})
-        descriptor = {**next(t for t in tools if t["toolId"] == "kb-search"), "toolId": "rogue-tool", "resource": "rogue-tool"}
+        descriptor = {**next(t for t in tools if t["toolId"] == "kb-search"), "toolId": "rogue-tool", "resource": "rogue-tool",
+                      "endpoint": self.stack.urls["kb-search"]}
         self.assertEqual(call_json("POST", self.stack.urls["tool-route"] + "/v1/tools", descriptor)[0], 403)
         agent = make_agent(Path(self.tmp) / "x", "probe-d", {"a.md": "# a\nb\n"})
         manifest = json.loads((agent / "agent-manifest.json").read_text(encoding="utf-8"))
@@ -162,6 +163,7 @@ class KbSearchStackTests(unittest.TestCase):
                                    {"X-Internal-Signature": sign(self.stack.internal_key, body)})[0], 200)
         request = {"query": "접근 제어", "knowledgeId": "acl-probe", "identity": identity, "policy": policy,
                    "traceparent": "00-" + "1" * 32 + "-" + "2" * 16 + "-01", "limit": 10}
+        self.assertEqual(call_json("POST", url + "/v1/retrievals", request)[0], 403)  # 도구 경로(서명)만 찾을 수 있다
         status, _, out = call_json("POST", url + "/v1/retrievals", request, {"X-Internal-Signature": sign(self.stack.internal_key, request)})
         self.assertEqual(status, 200)
         ref.validate("retrieval", out)
