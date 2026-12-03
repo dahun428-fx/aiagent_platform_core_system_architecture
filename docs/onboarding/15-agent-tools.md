@@ -144,67 +144,80 @@ Agent는 도구의 이름만 알고, 주소와 자격증명은 플랫폼이 가�
 
 ## 사례 조건
 
-`invoice-summary`가 ERP에서 청구서 `INV-2048`을 읽고, 이어서 재무팀 사용자가 그 요약을 거래처 담당자에게 메일로 보내 달라고 요청하는 경우입니다. 읽기는 바로 실행되고 메일 발송은 승인자가 승인할 때까지 멈추는 과정을 봅니다. 역할과 값은 [예시 구성](02-big-picture.md)과 같습니다.
+`invoice-summary`가 `user-demo`의 요청을 받아 청구서 조회 도구 `invoice-lookup`으로 `INV-2026-001`을 읽는 경우입니다. Agent 코드에는 도구의 주소도 자격증명도 없고, 플랫폼이 사용자를 대신하는 위임 토큰을 받아 MCP 서버를 호출하는 과정을 봅니다. 값은 [예시 구성](02-big-picture.md)과 같고, 읽기 흐름은 스켈레톤에서 실제로 실행한 값입니다.
 
-| 항목 | 읽기 | 쓰기 |
-|---|---|---|
-| Agent | `invoice-summary` | `invoice-mailer` |
-| Manifest `capabilities.tools` | `tool-erp-read` | `tool-mail-send` |
-| 도구 `effect` | `read` | `write` |
-| 호출자 | 재무팀 사용자 `finance.analyst` | 재무팀 사용자 `finance.analyst` |
-| 입력 | `"청구서 INV-2048 요약해 줘"` | `"이 요약을 한빛상사 담당자에게 메일로 보내 줘"` |
-| 승인 | 필요 없음 | 승인자 `finance.approver` |
+| 항목 | 값 |
+|---|---|
+| Agent | `invoice-summary` 1.0.0, Manifest `capabilities.tools`: `invoice-lookup` |
+| 도구 | `invoice-lookup` 1.0.0, `protocol` `mcp`, `effect` `read` |
+| 호출자 | `user-demo` (`tools.read` 있음) |
+| 입력 | `"청구서 INV-2026-001 요약해 줘"` |
+| 도구 서버 | `impl/tools/invoice_mcp.py` (MCP 2026-07-28, 공식 MCP Python SDK) |
 
 ## 호출과 등록 정보
 
-`invoice-summary`가 ERP를 조회하는 코드입니다. 주소와 자격증명이 없습니다.
+`invoice-summary`가 도구를 호출하는 코드입니다(`impl/agents/invoice-summary/agent.py`). 주소와 자격증명이 없습니다.
 
 <!-- kind: example -->
 
 ```python
-found = ctx.call_tool("tool-erp-read", "1.0.0", {"query": "INV-2048"})
+content = ctx.call_tool("invoice-lookup", "1.0.0", {"query": match[0]})   # match[0] == "INV-2026-001"
 ```
 
-도구 경로가 `tool-erp-read`로 찾는 descriptor입니다. 저장소의 `examples/fixtures/tool-descriptor.json`과 같은 필드입니다.
+도구 경로에 등록된 `invoice-lookup`의 descriptor입니다(`impl/gateway/tool_route.py`의 `INVOICE`). `examples/fixtures/tool-descriptor.json`에서 이름, 버전, `protocol`, `resource`만 바꾼 것입니다.
 
 <!-- kind: example -->
 
 ```json
 {
-  "toolId": "tool-erp-read",
+  "toolId": "invoice-lookup",
   "version": "1.0.0",
-  "protocol": "rest-openapi",
+  "protocol": "mcp",
+  "resource": "invoice-lookup",
   "effect": "read",
-  "allowedScopes": ["tools.read"],
-  "inputSchema": "…/tool-input.schema.json",
-  "outputSchema": "…/tool-output.schema.json"
+  "inputSchema": "https://agent.example.invalid/contracts/tool-input.schema.json",
+  "outputSchema": "https://agent.example.invalid/contracts/tool-output.schema.json",
+  "allowedScopes": ["tools.read"]
 }
 ```
 
-- `effect`가 `read`이므로 승인 없이 실행됩니다. `tool-mail-send`는 여기가 `write`입니다.
-- `allowedScopes`의 `tools.read`를 `finance.analyst`가 가지고 있어 조회가 됩니다.
+- `protocol`이 `mcp`이므로 도구 경로가 공식 MCP SDK 클라이언트로 `tools/call`을 보냅니다.
+- `effect`가 `read`이므로 승인 없이 실행됩니다.
+- `allowedScopes`의 `tools.read`를 `user-demo`가 가지고 있어 조회가 됩니다.
 
 ## 처리 단계
 
 | 순서 | 단계 | 이 예시의 값 | 결과 |
 |---|---|---|---|
-| 1 | Agent 코드가 도구 호출 | `tool-erp-read` `1.0.0`, `{"query": "INV-2048"}` | 도구 경로로 전달 |
-| 2 | Manifest 확인 | `invoice-summary`의 `capabilities.tools`에 `tool-erp-read` 있음 | 통과 |
-| 3 | scope 확인 | `finance.analyst`에게 `tools.read` 있음 | 통과 |
-| 4 | 자격증명 사용 | Credential Broker가 이 호출에 묶인 lease 발급, adapter 안에서 교환 | ERP 조회 1건 |
-| 5 | 결과 반환 | 한빛상사, 12,400,000원, 납기 2026-11-30 | 응답에 토큰과 주소 없음 |
-| 6 | 쓰기 요청 | `invoice-mailer`가 `tool-mail-send` 호출 | `waiting_approval`로 멈춤 |
-| 7 | 승인 후 재개 | `finance.approver`가 이 요청에 묶인 승인 제출 | 메일 1건 발송 |
+| 1 | Agent 코드가 도구 호출 | `invoice-lookup` 1.0.0, `{"query": "INV-2026-001"}` | Runtime으로 전달 |
+| 2 | Manifest 확인 | `capabilities.tools`에 `invoice-lookup` 있음 | 통과 |
+| 3 | 위임 토큰 교환 (RFC 8693) | `sub` `user-demo`, `act` `spiffe://agent-platform.local/agent/invoice-summary`, 대상 MCP 서버 하나, scope `tools.read`, 60초 | Runtime이 Agent 대신 받음 |
+| 4 | 도구 경로 확인 | 등록된 도구, 정책의 허용 자원, scope `tools.read`, MCP 도구는 토큰 필수 | 통과 |
+| 5 | MCP 서버의 토큰 검증 | 서명, 발급자, 대상(이 서버), `typ` `at+jwt`, `act` | 통과 |
+| 6 | 도구 결과 검사 | Guardrails 도구 집행 지점 | 통과 |
+| 7 | 결과 반환 | `청구서 INV-2026-001 / 거래처 한빛상사 / 합계 1,250,000원 / 지급 기한 2026-12-31 / 지급 상태 미지급` | Agent가 받는 값에 토큰과 주소 없음 |
+
+MCP 서버의 감사 기록에는 이 호출이 `user-demo`(누구를 위해)와 invoice-summary(누가 대신)의 호출로 남습니다. Agent Platform APIs에 보낸 사용자 토큰을 MCP 서버에 그대로 넘기면 대상이 달라 401입니다(token passthrough 금지).
 
 ## 실패 사례
 
-| 바꾼 조건 | 앱이 받은 응답 | 내부 진단 |
-|---|---|---|
-| `invoice-summary` 코드가 Manifest에 없는 `tool-mail-send`를 호출 | 403 `Tool is not declared in the Agent Manifest` | 실행 중 거절. Manifest에 추가해 새 버전으로 등록해야 합니다 |
-| 등록되지 않은 `tool-fax-send`를 호출 | 403 `Policy denied` | `Tool not approved` |
-| `invoice-mailer`가 승인 없이 `tool-mail-send`를 호출 | 403 `Policy denied` | `Write tool requires approval` |
-| 만료된 승인, 또는 다른 요청에서 받은 승인을 붙임 | 403 `Policy denied` | `Approval is stale or not bound to this request` |
-| 승인된 발송 중 메일 서버 응답이 끊김 | 실패 응답 | `unknown_outcome`. 메일 서버의 발송 기록과 대조합니다 |
+| 바꾼 조건 | 앱이 받은 응답 | 내부 진단 | 확인하는 곳 |
+|---|---|---|---|
+| 비고란에 지시문이 심긴 `INV-2026-003`을 조회 | 403 `FORBIDDEN`, `Blocked by guardrail: injected-instruction` | 도구 결과 집행 지점의 `injected-instruction`(OWASP ASI01) | 스켈레톤 |
+| 위임 토큰 없이 MCP 서버를 호출 | 401 | MCP 서버가 `resource_metadata`와 함께 거절 | 스켈레톤 `make skeleton` 6단계 |
+| Agent 코드가 Manifest에 없는 도구를 호출 | 403 `Tool is not declared in the Agent Manifest` | 등록한 코드가 실행 중에 거절됨 | 적합성 C8 |
+| 등록되지 않은 도구를 호출 | 403 `Policy denied` | `Tool not approved` | 시나리오 S5 `tool-not-approved` |
+
+**쓰기 도구** 스켈레톤의 청구서 흐름에는 아직 쓰기 도구가 없습니다. 아래는 요약을 거래처에 메일로 보내는 `invoice-mailer`를 예로 든 것이고, 같은 규칙은 시나리오 S6a의 쓰기 도구 `tool-ticket`으로 실행해 확인합니다.
+
+<!-- kind: example -->
+
+| 조건 | 앱이 받은 응답 | 내부 진단 | 시나리오 |
+|---|---|---|---|
+| `invoice-mailer`가 승인 없이 `tool-mail-send`를 호출 | 403 `Policy denied` | `Write tool requires approval` | S6a `write-no-approval` |
+| 만료된 승인, 또는 다른 요청에서 받은 승인을 붙임 | 403 `Policy denied` | `Approval is stale or not bound to this request` | S6a `write-approval-expired`, `write-approval-other-request` |
+| 승인자 `user-approver`가 이 요청에 묶인 승인을 제출 | 200, 메일 1건 발송 | 승인과 `tools.write` 확인 | S6a `write-approved` |
+| 승인된 발송 중 메일 서버 응답이 끊김 | 실패 응답 | `unknown_outcome`. 메일 서버의 발송 기록과 대조합니다 | S6a `write-response-lost` |
 
 ## 직접 해 보기
 
@@ -215,33 +228,7 @@ found = ctx.call_tool("tool-erp-read", "1.0.0", {"query": "INV-2048"})
 <li>쓰기 도구에 다른 요청에서 받은 승인을 붙여 보세요. 앱은 무엇을 받나요. 승인이 아예 없을 때와 구별할 수 있나요.</li>
 </ol>
 
-**내 PC에서 해 보기** 저장소 루트에서 실행합니다. 로컬에서는 예시의 이름 대신 아래 mock 도구를 씁니다.
-
-| 예시 | 내 PC |
-|---|---|
-| `tool-erp-read` `1.0.0` | `tool-search` `0.1.0` |
-| 테넌트 `finance` | `tenant-demo` |
-| `finance.analyst`의 토큰 | `Bearer mock-user` |
-
-```bash
-python scripts/agentctl.py run --port 8765 --agents-dir examples/agents
-```
-
-다른 터미널에서 요청을 보냅니다.
-
-```bash
-curl -s -X POST http://127.0.0.1:8765/v1/agents/invoice-summary/invocations \
-  -H "Authorization: Bearer mock-user" -H "Idempotency-Key: demo-a1" -H "Content-Type: application/json" \
-  -d '{"input":{"type":"message","content":"청구서 INV-2048 요약해 줘"},"context":{"tenantId":"tenant-demo","dataClassification":"confidential"},"execution":{"mode":"sync","timeoutMs":30000}}'
-```
-
-<!-- kind: run boundary: local -->
-
-```json
-{"invocationId":"inv-9946215c02f347bd8ba5de71ca079905","agentVersion":"0.1.0","status":"succeeded","output":{"type":"message","content":"mock:Summarize the invoice: tool:청구서 INV-2048 요약해 줘"},"traceparent":"00-d0f1038087eb42d6b187b4c8ba5caa2a-ae9b01ef32f942d6-01","routeDecisionId":"route-self-hosted","usage":{"inputTokens":7,"outputTokens":7}}
-```
-
-`output.content` 안의 `tool:청구서 INV-2048 요약해 줘`가 도구가 돌려준 값입니다. 로컬 mock 도구는 받은 검색어 앞에 `tool:`을, mock 모델은 받은 글 앞에 `mock:`을 붙여 돌려주므로 실제 요약은 나오지 않습니다. 호출 번호와 추적 번호는 실행할 때마다 달라집니다. 쓰기와 승인은 `make scenarios`의 S5, S6a 줄에서 확인합니다(PostgreSQL이 필요합니다. [로컬 환경 구성](07-hands-on.md)).
+**내 PC에서 해 보기** 저장소 루트에서 `make skeleton`을 실행하면 6번째 줄(도구 호출)이 위임 토큰으로 `invoice-lookup`을 호출하고 토큰 없는 호출이 401인지 확인합니다. 7번째 줄(검사)은 `INV-2026-003`의 지시문이 막히는지 봅니다. 쓰기와 승인은 `make scenarios`의 S5, S6a 줄에서 확인합니다. 모두 PostgreSQL이 필요합니다([로컬 환경 구성](07-hands-on.md)).
 
 ## 코드로 보기: 도구 경로를 붙인다
 
@@ -258,7 +245,7 @@ ERP_PASSWORD = "erp-s3cret"
 
 
 def handle(content):
-    invoice_id = re.search(r"INV-\d+", content).group()
+    invoice_id = re.search(r"INV-\d{4}-\d{3}", content).group()
     invoice = world.erp_read(ERP_PASSWORD, invoice_id)
     return world.model(f"{invoice['vendor']} {invoice['amount']:,}원, 납기 {invoice['due']}")
 ```
@@ -271,7 +258,7 @@ def handle(content):
 
 <!-- kind: example -->
 ```json
-{"id": "invoice-summary", "tools": ["tool-erp-read"]}
+{"id": "invoice-summary", "tools": ["invoice-lookup"]}
 ```
 
 ```text
@@ -291,7 +278,7 @@ def handle(content):
 # ① 비밀번호는 플랫폼이 가진다
 VAULT = {"erp": world.ERP_PASSWORD}
 # ② 이름과 실제로 할 일의 짝
-TOOLS = {"tool-erp-read": lambda args: world.erp_read(VAULT["erp"], args["invoice_id"])}
+TOOLS = {"invoice-lookup": lambda args: world.erp_read(VAULT["erp"], args["invoice_id"])}
 MANIFEST = json.loads((Path(__file__).parent / "manifest.json").read_text(encoding="utf-8"))
 
 
@@ -323,7 +310,7 @@ class Context:
 
 | 호출 | 끝나는 곳 | 결과 | ERP에 나간 요청 |
 |---|---|---|---|
-| `ctx.call_tool("tool-erp-read", {"invoice_id": "INV-2048"})` | ④ | `{'vendor': '한빛상사', 'amount': 12400000, 'due': '2026-11-30'}` | 1건 |
+| `ctx.call_tool("invoice-lookup", {"invoice_id": "INV-2026-001"})` | ④ | `{'vendor': '한빛상사', 'amount': 1250000, 'due': '2026-12-31'}` | 1건 |
 | `ctx.call_tool("tool-mail-send", {})` | ③ | `PermissionError: tool-mail-send는 Manifest에 없는 도구입니다` | 없음 |
 
 두 번째 행에서 `tool-mail-send`라는 도구가 플랫폼에 있는지 없는지는 따지지도 않았습니다. Manifest에 없다는 이유만으로 먼저 거절됩니다.
@@ -338,9 +325,9 @@ class Context:
 -
 -def handle(content):
 +def handle(ctx, content):
-     invoice_id = re.search(r"INV-\d+", content).group()
+     invoice_id = re.search(r"INV-\d{4}-\d{3}", content).group()
 -    invoice = world.erp_read(ERP_PASSWORD, invoice_id)
-+    invoice = ctx.call_tool("tool-erp-read", {"invoice_id": invoice_id})
++    invoice = ctx.call_tool("invoice-lookup", {"invoice_id": invoice_id})
      return world.model(f"{invoice['vendor']} {invoice['amount']:,}원, 납기 {invoice['due']}")
 ```
 
@@ -352,12 +339,12 @@ class Context:
 
 <!-- kind: run boundary: local -->
 ```text
-응답 {'status': 200, 'output': '요약: 한빛상사 12,400,000원, 납기 2026-11-30'}
+응답 {'status': 200, 'output': '요약: 한빛상사 1,250,000원, 납기 2026-12-31'}
 PASS 1 토큰 없는 요청은 거절한다
 PASS 2 같은 요청이 두 번 와도 한 번만 실행한다
 PASS 3 Agent 코드에 ERP 비밀번호가 없다
 PASS 4 Manifest에 없는 도구는 부를 수 없다
-FAIL 5 권한이 모자란 사용자(finance.viewer)는 거절한다
+FAIL 5 권한이 모자란 사용자(user-viewer)는 거절한다
 FAIL 6 Agent 코드가 모델을 직접 부르지 않는다
 4/6
 ```
@@ -392,4 +379,4 @@ def undeclared_tool_denied():
 
 남은 FAIL 두 줄이 다음에 붙일 조각입니다. 검사 5는 같은 Agent를 호출해도 호출자의 권한에 따라 결과가 달라야 한다는 것이고(Agent Identity), 검사 6은 모델도 도구처럼 플랫폼을 거쳐 불러야 한다는 것입니다(Agent Gateway).
 
-다음 단계는 ⑤ 권한 위임입니다. 같은 Agent라도 `finance.analyst`의 호출은 실행되고 `finance.viewer`의 호출은 거절되는 이유를 봅니다.
+다음 단계는 ⑤ 권한 위임입니다. 같은 Agent라도 `user-demo`의 호출은 실행되고 `user-viewer`의 호출은 거절되는 이유와, 3번 단계의 위임 토큰이 어떻게 만들어지는지 봅니다.

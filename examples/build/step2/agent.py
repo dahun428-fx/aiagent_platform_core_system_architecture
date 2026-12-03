@@ -5,6 +5,6 @@ import world
 
 
 def handle(ctx, content):
-    invoice_id = re.search(r"INV-\d+", content).group()
-    invoice = ctx.call_tool("tool-erp-read", {"invoice_id": invoice_id})
+    invoice_id = re.search(r"INV-\d{4}-\d{3}", content).group()
+    invoice = ctx.call_tool("invoice-lookup", {"invoice_id": invoice_id})
     return world.model(f"{invoice['vendor']} {invoice['amount']:,}원, 납기 {invoice['due']}")

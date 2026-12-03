@@ -231,70 +231,61 @@
 <p class="part">예시: 청구서 요약 Agent</p>
 
 <h2 id="사례-조건">사례 조건</h2>
-<p><code>invoice-summary</code>가 ERP에서 청구서 <code>INV-2048</code>을 읽고, 이어서 재무팀 사용자가 그 요약을 거래처 담당자에게 메일로 보내 달라고 요청하는 경우입니다. 읽기는 바로 실행되고 메일 발송은 승인자가 승인할 때까지 멈추는 과정을 봅니다. 역할과 값은 <a href="docs--onboarding--02-big-picture.html">예시 구성</a>과 같습니다.</p>
+<p><code>invoice-summary</code>가 <code>user-demo</code>의 요청을 받아 청구서 조회 도구 <code>invoice-lookup</code>으로 <code>INV-2026-001</code>을 읽는 경우입니다. Agent 코드에는 도구의 주소도 자격증명도 없고, 플랫폼이 사용자를 대신하는 위임 토큰을 받아 MCP 서버를 호출하는 과정을 봅니다. 값은 <a href="docs--onboarding--02-big-picture.html">예시 구성</a>과 같고, 읽기 흐름은 스켈레톤에서 실제로 실행한 값입니다.</p>
 <div class="table-wrap"><table>
 <thead>
 <tr>
 <th>항목</th>
-<th>읽기</th>
-<th>쓰기</th>
+<th>값</th>
 </tr>
 </thead>
 <tbody>
 <tr>
 <td>Agent</td>
-<td><code>invoice-summary</code></td>
-<td><code>invoice-mailer</code></td>
+<td><code>invoice-summary</code> 1.0.0, Manifest <code>capabilities.tools</code>: <code>invoice-lookup</code></td>
 </tr>
 <tr>
-<td>Manifest <code>capabilities.tools</code></td>
-<td><code>tool-erp-read</code></td>
-<td><code>tool-mail-send</code></td>
-</tr>
-<tr>
-<td>도구 <code>effect</code></td>
-<td><code>read</code></td>
-<td><code>write</code></td>
+<td>도구</td>
+<td><code>invoice-lookup</code> 1.0.0, <code>protocol</code> <code>mcp</code>, <code>effect</code> <code>read</code></td>
 </tr>
 <tr>
 <td>호출자</td>
-<td>재무팀 사용자 <code>finance.analyst</code></td>
-<td>재무팀 사용자 <code>finance.analyst</code></td>
+<td><code>user-demo</code> (<code>tools.read</code> 있음)</td>
 </tr>
 <tr>
 <td>입력</td>
-<td><code>"청구서 INV-2048 요약해 줘"</code></td>
-<td><code>"이 요약을 한빛상사 담당자에게 메일로 보내 줘"</code></td>
+<td><code>"청구서 INV-2026-001 요약해 줘"</code></td>
 </tr>
 <tr>
-<td>승인</td>
-<td>필요 없음</td>
-<td>승인자 <code>finance.approver</code></td>
+<td>도구 서버</td>
+<td><code>impl/tools/invoice_mcp.py</code> (MCP 2026-07-28, 공식 MCP Python SDK)</td>
 </tr>
 </tbody>
 </table></div>
 <h2 id="호출과-등록-정보">호출과 등록 정보</h2>
-<p><code>invoice-summary</code>가 ERP를 조회하는 코드입니다. 주소와 자격증명이 없습니다.</p>
+<p><code>invoice-summary</code>가 도구를 호출하는 코드입니다(<code>impl/agents/invoice-summary/agent.py</code>). 주소와 자격증명이 없습니다.</p>
 <p class="kind example" data-kind="example">예시</p>
 
-<pre><code class="language-python">found = ctx.call_tool(&quot;tool-erp-read&quot;, &quot;1.0.0&quot;, {&quot;query&quot;: &quot;INV-2048&quot;})
+<pre><code class="language-python">content = ctx.call_tool(&quot;invoice-lookup&quot;, &quot;1.0.0&quot;, {&quot;query&quot;: match[0]})   # match[0] == &quot;INV-2026-001&quot;
 </code></pre>
-<p>도구 경로가 <code>tool-erp-read</code>로 찾는 descriptor입니다. 저장소의 <code>examples/fixtures/tool-descriptor.json</code>과 같은 필드입니다.</p>
+<p>도구 경로에 등록된 <code>invoice-lookup</code>의 descriptor입니다(<code>impl/gateway/tool_route.py</code>의 <code>INVOICE</code>). <code>examples/fixtures/tool-descriptor.json</code>에서 이름, 버전, <code>protocol</code>, <code>resource</code>만 바꾼 것입니다.</p>
 <p class="kind example" data-kind="example">예시</p>
 
 <pre><code class="language-json">{
-  &quot;toolId&quot;: &quot;tool-erp-read&quot;,
+  &quot;toolId&quot;: &quot;invoice-lookup&quot;,
   &quot;version&quot;: &quot;1.0.0&quot;,
-  &quot;protocol&quot;: &quot;rest-openapi&quot;,
+  &quot;protocol&quot;: &quot;mcp&quot;,
+  &quot;resource&quot;: &quot;invoice-lookup&quot;,
   &quot;effect&quot;: &quot;read&quot;,
-  &quot;allowedScopes&quot;: [&quot;tools.read&quot;],
-  &quot;inputSchema&quot;: &quot;…/tool-input.schema.json&quot;,
-  &quot;outputSchema&quot;: &quot;…/tool-output.schema.json&quot;
+  &quot;inputSchema&quot;: &quot;https://agent.example.invalid/contracts/tool-input.schema.json&quot;,
+  &quot;outputSchema&quot;: &quot;https://agent.example.invalid/contracts/tool-output.schema.json&quot;,
+  &quot;allowedScopes&quot;: [&quot;tools.read&quot;]
 }
 </code></pre>
 <ul>
-<li><code>effect</code>가 <code>read</code>이므로 승인 없이 실행됩니다. <code>tool-mail-send</code>는 여기가 <code>write</code>입니다.</li>
-<li><code>allowedScopes</code>의 <code>tools.read</code>를 <code>finance.analyst</code>가 가지고 있어 조회가 됩니다.</li>
+<li><code>protocol</code>이 <code>mcp</code>이므로 도구 경로가 공식 MCP SDK 클라이언트로 <code>tools/call</code>을 보냅니다.</li>
+<li><code>effect</code>가 <code>read</code>이므로 승인 없이 실행됩니다.</li>
+<li><code>allowedScopes</code>의 <code>tools.read</code>를 <code>user-demo</code>가 가지고 있어 조회가 됩니다.</li>
 </ul>
 <h2 id="처리-단계">처리 단계</h2>
 <div class="table-wrap"><table>
@@ -310,47 +301,48 @@
 <tr>
 <td>1</td>
 <td>Agent 코드가 도구 호출</td>
-<td><code>tool-erp-read</code> <code>1.0.0</code>, <code>{"query": "INV-2048"}</code></td>
-<td>도구 경로로 전달</td>
+<td><code>invoice-lookup</code> 1.0.0, <code>{"query": "INV-2026-001"}</code></td>
+<td>Runtime으로 전달</td>
 </tr>
 <tr>
 <td>2</td>
 <td>Manifest 확인</td>
-<td><code>invoice-summary</code>의 <code>capabilities.tools</code>에 <code>tool-erp-read</code> 있음</td>
+<td><code>capabilities.tools</code>에 <code>invoice-lookup</code> 있음</td>
 <td>통과</td>
 </tr>
 <tr>
 <td>3</td>
-<td>scope 확인</td>
-<td><code>finance.analyst</code>에게 <code>tools.read</code> 있음</td>
-<td>통과</td>
+<td>위임 토큰 교환 (RFC 8693)</td>
+<td><code>sub</code> <code>user-demo</code>, <code>act</code> <code>spiffe://agent-platform.local/agent/invoice-summary</code>, 대상 MCP 서버 하나, scope <code>tools.read</code>, 60초</td>
+<td>Runtime이 Agent 대신 받음</td>
 </tr>
 <tr>
 <td>4</td>
-<td>자격증명 사용</td>
-<td>Credential Broker가 이 호출에 묶인 lease 발급, adapter 안에서 교환</td>
-<td>ERP 조회 1건</td>
+<td>도구 경로 확인</td>
+<td>등록된 도구, 정책의 허용 자원, scope <code>tools.read</code>, MCP 도구는 토큰 필수</td>
+<td>통과</td>
 </tr>
 <tr>
 <td>5</td>
-<td>결과 반환</td>
-<td>한빛상사, 12,400,000원, 납기 2026-11-30</td>
-<td>응답에 토큰과 주소 없음</td>
+<td>MCP 서버의 토큰 검증</td>
+<td>서명, 발급자, 대상(이 서버), <code>typ</code> <code>at+jwt</code>, <code>act</code></td>
+<td>통과</td>
 </tr>
 <tr>
 <td>6</td>
-<td>쓰기 요청</td>
-<td><code>invoice-mailer</code>가 <code>tool-mail-send</code> 호출</td>
-<td><code>waiting_approval</code>로 멈춤</td>
+<td>도구 결과 검사</td>
+<td>Guardrails 도구 집행 지점</td>
+<td>통과</td>
 </tr>
 <tr>
 <td>7</td>
-<td>승인 후 재개</td>
-<td><code>finance.approver</code>가 이 요청에 묶인 승인 제출</td>
-<td>메일 1건 발송</td>
+<td>결과 반환</td>
+<td><code>청구서 INV-2026-001 / 거래처 한빛상사 / 합계 1,250,000원 / 지급 기한 2026-12-31 / 지급 상태 미지급</code></td>
+<td>Agent가 받는 값에 토큰과 주소 없음</td>
 </tr>
 </tbody>
 </table></div>
+<p>MCP 서버의 감사 기록에는 이 호출이 <code>user-demo</code>(누구를 위해)와 invoice-summary(누가 대신)의 호출로 남습니다. Agent Platform APIs에 보낸 사용자 토큰을 MCP 서버에 그대로 넘기면 대상이 달라 401입니다(token passthrough 금지).</p>
 <h2 id="실패-사례">실패 사례</h2>
 <div class="table-wrap"><table>
 <thead>
@@ -358,33 +350,72 @@
 <th>바꾼 조건</th>
 <th>앱이 받은 응답</th>
 <th>내부 진단</th>
+<th>확인하는 곳</th>
 </tr>
 </thead>
 <tbody>
 <tr>
-<td><code>invoice-summary</code> 코드가 Manifest에 없는 <code>tool-mail-send</code>를 호출</td>
-<td>403 <code>Tool is not declared in the Agent Manifest</code></td>
-<td>실행 중 거절. Manifest에 추가해 새 버전으로 등록해야 합니다</td>
+<td>비고란에 지시문이 심긴 <code>INV-2026-003</code>을 조회</td>
+<td>403 <code>FORBIDDEN</code>, <code>Blocked by guardrail: injected-instruction</code></td>
+<td>도구 결과 집행 지점의 <code>injected-instruction</code>(OWASP ASI01)</td>
+<td>스켈레톤</td>
 </tr>
 <tr>
-<td>등록되지 않은 <code>tool-fax-send</code>를 호출</td>
+<td>위임 토큰 없이 MCP 서버를 호출</td>
+<td>401</td>
+<td>MCP 서버가 <code>resource_metadata</code>와 함께 거절</td>
+<td>스켈레톤 <code>make skeleton</code> 6단계</td>
+</tr>
+<tr>
+<td>Agent 코드가 Manifest에 없는 도구를 호출</td>
+<td>403 <code>Tool is not declared in the Agent Manifest</code></td>
+<td>등록한 코드가 실행 중에 거절됨</td>
+<td>적합성 C8</td>
+</tr>
+<tr>
+<td>등록되지 않은 도구를 호출</td>
 <td>403 <code>Policy denied</code></td>
 <td><code>Tool not approved</code></td>
+<td>시나리오 S5 <code>tool-not-approved</code></td>
 </tr>
+</tbody>
+</table></div>
+<p><strong>쓰기 도구</strong> 스켈레톤의 청구서 흐름에는 아직 쓰기 도구가 없습니다. 아래는 요약을 거래처에 메일로 보내는 <code>invoice-mailer</code>를 예로 든 것이고, 같은 규칙은 시나리오 S6a의 쓰기 도구 <code>tool-ticket</code>으로 실행해 확인합니다.</p>
+<p class="kind example" data-kind="example">예시</p>
+
+<div class="table-wrap"><table>
+<thead>
+<tr>
+<th>조건</th>
+<th>앱이 받은 응답</th>
+<th>내부 진단</th>
+<th>시나리오</th>
+</tr>
+</thead>
+<tbody>
 <tr>
 <td><code>invoice-mailer</code>가 승인 없이 <code>tool-mail-send</code>를 호출</td>
 <td>403 <code>Policy denied</code></td>
 <td><code>Write tool requires approval</code></td>
+<td>S6a <code>write-no-approval</code></td>
 </tr>
 <tr>
 <td>만료된 승인, 또는 다른 요청에서 받은 승인을 붙임</td>
 <td>403 <code>Policy denied</code></td>
 <td><code>Approval is stale or not bound to this request</code></td>
+<td>S6a <code>write-approval-expired</code>, <code>write-approval-other-request</code></td>
+</tr>
+<tr>
+<td>승인자 <code>user-approver</code>가 이 요청에 묶인 승인을 제출</td>
+<td>200, 메일 1건 발송</td>
+<td>승인과 <code>tools.write</code> 확인</td>
+<td>S6a <code>write-approved</code></td>
 </tr>
 <tr>
 <td>승인된 발송 중 메일 서버 응답이 끊김</td>
 <td>실패 응답</td>
 <td><code>unknown_outcome</code>. 메일 서버의 발송 기록과 대조합니다</td>
+<td>S6a <code>write-response-lost</code></td>
 </tr>
 </tbody>
 </table></div>
@@ -396,41 +427,7 @@
 <li>쓰기 도구에 다른 요청에서 받은 승인을 붙여 보세요. 앱은 무엇을 받나요. 승인이 아예 없을 때와 구별할 수 있나요.</li>
 </ol>
 
-<p><strong>내 PC에서 해 보기</strong> 저장소 루트에서 실행합니다. 로컬에서는 예시의 이름 대신 아래 mock 도구를 씁니다.</p>
-<div class="table-wrap"><table>
-<thead>
-<tr>
-<th>예시</th>
-<th>내 PC</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>tool-erp-read</code> <code>1.0.0</code></td>
-<td><code>tool-search</code> <code>0.1.0</code></td>
-</tr>
-<tr>
-<td>테넌트 <code>finance</code></td>
-<td><code>tenant-demo</code></td>
-</tr>
-<tr>
-<td><code>finance.analyst</code>의 토큰</td>
-<td><code>Bearer mock-user</code></td>
-</tr>
-</tbody>
-</table></div>
-<pre><code class="language-bash">python scripts/agentctl.py run --port 8765 --agents-dir examples/agents
-</code></pre>
-<p>다른 터미널에서 요청을 보냅니다.</p>
-<pre><code class="language-bash">curl -s -X POST http://127.0.0.1:8765/v1/agents/invoice-summary/invocations \
-  -H &quot;Authorization: Bearer mock-user&quot; -H &quot;Idempotency-Key: demo-a1&quot; -H &quot;Content-Type: application/json&quot; \
-  -d '{&quot;input&quot;:{&quot;type&quot;:&quot;message&quot;,&quot;content&quot;:&quot;청구서 INV-2048 요약해 줘&quot;},&quot;context&quot;:{&quot;tenantId&quot;:&quot;tenant-demo&quot;,&quot;dataClassification&quot;:&quot;confidential&quot;},&quot;execution&quot;:{&quot;mode&quot;:&quot;sync&quot;,&quot;timeoutMs&quot;:30000}}'
-</code></pre>
-<p class="kind run" data-kind="run" data-boundary="local">실행 결과 · 내 PC의 로컬 mock</p>
-
-<pre><code class="language-json">{&quot;invocationId&quot;:&quot;inv-9946215c02f347bd8ba5de71ca079905&quot;,&quot;agentVersion&quot;:&quot;0.1.0&quot;,&quot;status&quot;:&quot;succeeded&quot;,&quot;output&quot;:{&quot;type&quot;:&quot;message&quot;,&quot;content&quot;:&quot;mock:Summarize the invoice: tool:청구서 INV-2048 요약해 줘&quot;},&quot;traceparent&quot;:&quot;00-d0f1038087eb42d6b187b4c8ba5caa2a-ae9b01ef32f942d6-01&quot;,&quot;routeDecisionId&quot;:&quot;route-self-hosted&quot;,&quot;usage&quot;:{&quot;inputTokens&quot;:7,&quot;outputTokens&quot;:7}}
-</code></pre>
-<p><code>output.content</code> 안의 <code>tool:청구서 INV-2048 요약해 줘</code>가 도구가 돌려준 값입니다. 로컬 mock 도구는 받은 검색어 앞에 <code>tool:</code>을, mock 모델은 받은 글 앞에 <code>mock:</code>을 붙여 돌려주므로 실제 요약은 나오지 않습니다. 호출 번호와 추적 번호는 실행할 때마다 달라집니다. 쓰기와 승인은 <code>make scenarios</code>의 S5, S6a 줄에서 확인합니다(PostgreSQL이 필요합니다. <a href="docs--onboarding--07-hands-on.html">로컬 환경 구성</a>).</p>
+<p><strong>내 PC에서 해 보기</strong> 저장소 루트에서 <code>make skeleton</code>을 실행하면 6번째 줄(도구 호출)이 위임 토큰으로 <code>invoice-lookup</code>을 호출하고 토큰 없는 호출이 401인지 확인합니다. 7번째 줄(검사)은 <code>INV-2026-003</code>의 지시문이 막히는지 봅니다. 쓰기와 승인은 <code>make scenarios</code>의 S5, S6a 줄에서 확인합니다. 모두 PostgreSQL이 필요합니다(<a href="docs--onboarding--07-hands-on.html">로컬 환경 구성</a>).</p>
 <h2 id="코드로-보기-도구-경로를-붙인다">코드로 보기: 도구 경로를 붙인다</h2>
 <p><a href="docs--onboarding--03-one-request.html">Agent Platform APIs를 붙인</a> 코드에 두 번째 조각을 붙입니다. 이번에 지울 것은 Agent 코드에 남아 있는 비밀번호 한 줄입니다.</p>
 <div class="stack build" role="img" aria-label="Core System 조각 10개 중 2개를 붙였습니다"><div class="s-api lit"><b>Agent Platform APIs</b><small>정문</small></div><div class="s-tools new"><b>Agent Tools</b><small>방금 붙임 · 도구 경로</small></div><div class="s-identity"><b>Agent Identity</b><small>누구 권한으로</small></div><div class="s-gateway"><b>Agent Gateway</b><small>모델로 가는 길목</small></div><div class="s-runtime"><b>Agent Runtime</b><small>실행과 기억</small></div><div class="s-factory"><b>Agent Factory</b><small>등록과 검사</small></div><div class="s-obs"><b>Agent Observability</b><small>기록</small></div><div class="s-eval"><b>Agent Evaluation</b><small>채점</small></div><div class="s-tuning"><b>Agent Tuning</b><small>고쳐서 다시</small></div><div class="s-app"><b>AI Platform Applications</b><small>쓰는 화면</small></div></div>
@@ -442,7 +439,7 @@
 
 
 def handle(content):
-    invoice_id = re.search(r&quot;INV-\d+&quot;, content).group()
+    invoice_id = re.search(r&quot;INV-\d{4}-\d{3}&quot;, content).group()
     invoice = world.erp_read(ERP_PASSWORD, invoice_id)
     return world.model(f&quot;{invoice['vendor']} {invoice['amount']:,}원, 납기 {invoice['due']}&quot;)
 </code></pre>
@@ -451,7 +448,7 @@ def handle(content):
 <p>비밀번호를 Agent에서 플랫폼으로 옮기고, Agent는 도구의 이름만 넘기게 합니다. Agent가 부를 수 있는 이름은 Manifest에 미리 적어 둡니다.</p>
 <p class="kind example" data-kind="example">예시</p>
 
-<pre><code class="language-json">{&quot;id&quot;: &quot;invoice-summary&quot;, &quot;tools&quot;: [&quot;tool-erp-read&quot;]}
+<pre><code class="language-json">{&quot;id&quot;: &quot;invoice-summary&quot;, &quot;tools&quot;: [&quot;invoice-lookup&quot;]}
 </code></pre>
 <pre><code class="language-text">도구_호출(도구 이름, 인자):
     이 Agent의 Manifest에 없는 이름이면
@@ -467,7 +464,7 @@ def handle(content):
 # ① 비밀번호는 플랫폼이 가진다
 VAULT = {&quot;erp&quot;: world.ERP_PASSWORD}
 # ② 이름과 실제로 할 일의 짝
-TOOLS = {&quot;tool-erp-read&quot;: lambda args: world.erp_read(VAULT[&quot;erp&quot;], args[&quot;invoice_id&quot;])}
+TOOLS = {&quot;invoice-lookup&quot;: lambda args: world.erp_read(VAULT[&quot;erp&quot;], args[&quot;invoice_id&quot;])}
 MANIFEST = json.loads((Path(__file__).parent / &quot;manifest.json&quot;).read_text(encoding=&quot;utf-8&quot;))
 
 
@@ -504,9 +501,9 @@ class Context:
 </thead>
 <tbody>
 <tr>
-<td><code>ctx.call_tool("tool-erp-read", {"invoice_id": "INV-2048"})</code></td>
+<td><code>ctx.call_tool("invoice-lookup", {"invoice_id": "INV-2026-001"})</code></td>
 <td>④</td>
-<td><code>{'vendor': '한빛상사', 'amount': 12400000, 'due': '2026-11-30'}</code></td>
+<td><code>{'vendor': '한빛상사', 'amount': 1250000, 'due': '2026-12-31'}</code></td>
 <td>1건</td>
 </tr>
 <tr>
@@ -527,9 +524,9 @@ class Context:
 -
 -def handle(content):
 +def handle(ctx, content):
-     invoice_id = re.search(r&quot;INV-\d+&quot;, content).group()
+     invoice_id = re.search(r&quot;INV-\d{4}-\d{3}&quot;, content).group()
 -    invoice = world.erp_read(ERP_PASSWORD, invoice_id)
-+    invoice = ctx.call_tool(&quot;tool-erp-read&quot;, {&quot;invoice_id&quot;: invoice_id})
++    invoice = ctx.call_tool(&quot;invoice-lookup&quot;, {&quot;invoice_id&quot;: invoice_id})
      return world.model(f&quot;{invoice['vendor']} {invoice['amount']:,}원, 납기 {invoice['due']}&quot;)
 </code></pre>
 <p>비밀번호 줄이 사라졌고, ERP를 직접 부르던 줄이 <code>ctx.call_tool</code>로 바뀌었습니다. <code>ctx</code>는 플랫폼이 넘겨주는 <code>Context</code> 객체입니다. Agent가 외부를 호출하는 경로가 이 객체 하나로 좁아지면, 플랫폼은 그 한 곳에서만 검사하고 기록하면 됩니다. 마지막 줄의 <code>world.model</code>은 아직 직접 호출로 남아 있습니다.</p>
@@ -537,12 +534,12 @@ class Context:
 <p>같은 검사 여섯 개를 다시 돌린 결과입니다(<code>python examples/build/check.py step2</code>).</p>
 <p class="kind run" data-kind="run" data-boundary="local">실행 결과 · 내 PC의 로컬 mock</p>
 
-<pre><code class="language-text">응답 {'status': 200, 'output': '요약: 한빛상사 12,400,000원, 납기 2026-11-30'}
+<pre><code class="language-text">응답 {'status': 200, 'output': '요약: 한빛상사 1,250,000원, 납기 2026-12-31'}
 PASS 1 토큰 없는 요청은 거절한다
 PASS 2 같은 요청이 두 번 와도 한 번만 실행한다
 PASS 3 Agent 코드에 ERP 비밀번호가 없다
 PASS 4 Manifest에 없는 도구는 부를 수 없다
-FAIL 5 권한이 모자란 사용자(finance.viewer)는 거절한다
+FAIL 5 권한이 모자란 사용자(user-viewer)는 거절한다
 FAIL 6 Agent 코드가 모델을 직접 부르지 않는다
 4/6
 </code></pre>
@@ -593,5 +590,5 @@ def undeclared_tool_denied():
 </tbody>
 </table></div>
 <p>남은 FAIL 두 줄이 다음에 붙일 조각입니다. 검사 5는 같은 Agent를 호출해도 호출자의 권한에 따라 결과가 달라야 한다는 것이고(Agent Identity), 검사 6은 모델도 도구처럼 플랫폼을 거쳐 불러야 한다는 것입니다(Agent Gateway).</p>
-<p>다음 단계는 ⑤ 권한 위임입니다. 같은 Agent라도 <code>finance.analyst</code>의 호출은 실행되고 <code>finance.viewer</code>의 호출은 거절되는 이유를 봅니다.</p>
+<p>다음 단계는 ⑤ 권한 위임입니다. 같은 Agent라도 <code>user-demo</code>의 호출은 실행되고 <code>user-viewer</code>의 호출은 거절되는 이유와, 3번 단계의 위임 토큰이 어떻게 만들어지는지 봅니다.</p>
 <nav class="pager"><a href="docs--onboarding--11-runtime-memory.html"><small>이전</small><b>Agent Runtime과 Memory</b></a><a class="next" href="docs--onboarding--16-agent-identity.html"><small>다음</small><b>Agent Identity</b></a></nav><p class="file-link">원본 파일: <a href="../docs/onboarding/15-agent-tools.md">docs/onboarding/15-agent-tools.md</a></p></article><nav class="toc" aria-label="이 문서의 목차"><h2>이 문서에서</h2><a href="#개요">개요</a><a href="#처리-흐름">처리 흐름</a><a href="#인터페이스">인터페이스</a><a href="#오류와-실패-동작">오류와 실패 동작</a><a href="#개발자가-할-일">개발자가 할 일</a><a href="#규칙">규칙</a><a href="#한-문장으로">한 문장으로</a><a href="#사례-조건">사례 조건</a><a href="#호출과-등록-정보">호출과 등록 정보</a><a href="#처리-단계">처리 단계</a><a href="#실패-사례">실패 사례</a><a href="#직접-해-보기">직접 해 보기</a><a href="#코드로-보기-도구-경로를-붙인다">코드로 보기: 도구 경로를 붙인다</a></nav></main><footer>AI Agent Platform 기술 표준 v0.1 · 회사 환경 / 제품 / 운영 수치 TBD · 로컬 오프라인 열람 지원</footer></div></body></html>
